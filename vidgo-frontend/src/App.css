@@ -174,8 +174,8 @@ p { margin: 0; }
 .smart-ico.playlist, .smart-ico.multi { color: var(--accent3); border-color: rgba(168, 85, 247, 0.4); background: rgba(168, 85, 247, 0.12); }
 
 .smart-box textarea {
-  flex: 1; min-height: 44px; padding: 10px 4px; border: 0; border-radius: 0;
-  background: transparent; box-shadow: none; resize: none; line-height: 1.4;
+  flex: 1; height: 42px; min-height: 42px; padding: 9px 4px; border: 0; border-radius: 0;
+  background: transparent; box-shadow: none; resize: none; line-height: 24px;
 }
 .smart-box textarea:focus { border: 0; box-shadow: none; outline: none; }
 .smart-actions { display: flex; align-items: center; gap: 8px; flex: none; }
