@@ -1,6 +1,11 @@
-import { useState, useEffect, useMemo, useRef, useCallback, memo } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback, memo, lazy, Suspense, useSyncExternalStore } from 'react';
 import axios from 'axios';
 import './App.css';
+
+// Lazy-loaded chunks: only downloaded by browser when actually opened/used
+const YouTubeSearch = lazy(() => import('./components/YouTubeSearch'));
+const PlaylistPanel = lazy(() => import('./components/PlaylistPanel'));
+const SettingsModal = lazy(() => import('./components/SettingsModal'));
 
 // vite dev server  -> backend on port 5000 of the same machine
 // production build -> same address the page was opened from
@@ -10,12 +15,67 @@ axios.defaults.timeout = 60000;
 const FORMATS = [['mp4', 'Video'], ['mp3', 'MP3'], ['m4a', 'M4A']];
 const DEFAULT_RES = [2160, 1440, 1080, 720, 480, 360, 240, 144];
 const TAG = { 2160: '4K', 1440: '2K', 1080: 'Full HD', 720: 'HD' };
-const LIMITS = [['0', 'No limit'], ['10', '10 MB/s'], ['5', '5 MB/s'], ['2', '2 MB/s'], ['1', '1 MB/s']];
 const VID = /(?:v=|youtu\.be\/|shorts\/|live\/|embed\/)([\w-]{11})/;
 const LST = /[?&]list=((?:PL|UU|OL|FL|LL|WL|VL)[\w-]{8,62})/;
 const parse = (u) => ({ vid: u.match(VID)?.[1], list: u.match(LST)?.[1] });
-const IDLE = { percent: 0, status: '', speed: '', eta: '', label: '', mb_done: null, mb_total: null, state: '', ahead: 0 };
-const BADGE = { wait: 'Waiting', run: 'Downloading', fail: 'Failed' };
+
+const IDLE_PROG = Object.freeze({
+  seq: 0, percent: 0, status: '', detail: '', stage: '', speed: '', speed_bps: 0, eta: '',
+  label: '', mb_done: null, mb_total: null, state: '', ahead: 0, qi: 0, qn: 0,
+  speeds: [], peak_bps: 0,
+});
+const STEPS = [
+  ['connect', 'Connect'],
+  ['download', 'Download'],
+  ['merge', 'Process'],
+  ['save', 'Save'],
+];
+
+const stageRank = (stage, state) => {
+  if (state === 'delivered' || stage === 'done') return 4;
+  if (state === 'sending' || state === 'ready' || stage === 'save' || stage === 'ready') return 3;
+  if (stage === 'merge') return 2;
+  if (stage === 'video' || stage === 'audio') return 1;
+  return 0;
+};
+
+const fmtPeak = (bps) => {
+  if (!bps || bps <= 0) return '';
+  if (bps >= 1048576) return `${(bps / 1048576).toFixed(1)} MB/s`;
+  return `${Math.round(bps / 1024)} KB/s`;
+};
+
+const fmtMb = (mb, exact) => (mb == null ? null : `${exact ? '' : '~'}${mb} MB`);
+
+// Isolated progress store so high-frequency SSE ticks NEVER re-render App, Search, or Playlists
+const progStore = (() => {
+  let snap = IDLE_PROG;
+  const subs = new Set();
+  return {
+    get: () => snap,
+    set: (next) => {
+      const merged = typeof next === 'function' ? next(snap) : { ...IDLE_PROG, ...next };
+      const prevSpeeds = next.resetSpeeds ? [] : snap.speeds;
+      let speeds = prevSpeeds;
+      let peak_bps = next.resetSpeeds ? 0 : snap.peak_bps;
+      const bps = Number(merged.speed_bps || 0);
+      if (bps > 0) {
+        speeds = [...prevSpeeds.slice(-27), bps];
+        if (bps > peak_bps) peak_bps = bps;
+      }
+      snap = { ...merged, speeds, peak_bps };
+      subs.forEach((fn) => fn());
+    },
+    reset: () => {
+      snap = IDLE_PROG;
+      subs.forEach((fn) => fn());
+    },
+    subscribe: (fn) => {
+      subs.add(fn);
+      return () => subs.delete(fn);
+    },
+  };
+})();
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
@@ -43,32 +103,144 @@ const chime = () => {
   } catch { /* audio not allowed */ }
 };
 
-const Svg = ({ d }) => (
-  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
+const Svg = ({ d, size = 20 }) => (
+  <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d={d} />
+  </svg>
 );
 
 const IC = {
-  down: 'M12 3v12m0 0l-5-5m5 5l5-5M4 21h16',
-  clock: 'M12 7v5l3 2M12 21a9 9 0 100-18 9 9 0 000 18z',
   sliders: 'M4 6h9m4 0h3M4 12h3m4 0h9M4 18h11m4 0h1M13 4v4M7 10v4M15 16v4',
-  sun: 'M12 4V2m0 20v-2m8-8h2M2 12h2m13.7-5.7l1.4-1.4M4.9 19.1l1.4-1.4m0-11.4L4.9 4.9m14.2 14.2l-1.4-1.4M12 17a5 5 0 100-10 5 5 0 000 10z',
-  moon: 'M21 12.8A9 9 0 1111.2 3a7 7 0 009.8 9.8z',
-  x: 'M6 18L18 6M6 6l12 12', // Close icon added
+  check: 'M5 13l4 4L19 7',
+  bolt: 'M13 2L4 14h7l-1 8 9-12h-7l1-8z',
+  clock: 'M12 7v5l3 2M12 21a9 9 0 100-18 9 9 0 000 18z',
+  harddrive: 'M4 15h16M5 11l1.5-5h11L19 11v6a2 2 0 01-2 2H7a2 2 0 01-2-2v-6z',
+  img: 'M4 6a2 2 0 012-2h12a2 2 0 012 2v12a2 2 0 01-2 2H6a2 2 0 01-2-2V6zm0 10l5-5 4 4 3-3 4 4M9 9h.01',
+  shield: 'M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z',
+  search: 'M21 21l-4.35-4.35M11 18a7 7 0 100-14 7 7 0 000 14z',
+  sub: 'M4 6h16a2 2 0 012 2v8a2 2 0 01-2 2H4a2 2 0 01-2-2V8a2 2 0 012-2zm4 7h4m4 0h2m-10 3h6',
+  x: 'M6 18L18 6M6 6l12 12',
+  clip: 'M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 012-2h2a2 2 0 012 2M9 5a2 2 0 002 2h2a2 2 0 002-2',
+  link: 'M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71',
+  list: 'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
+  expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
 };
 
-const Row = memo(function Row({ e, on, st, locked, toggle }) {
-  const s = st?.s;
+const Sparkline = memo(function Sparkline({ data }) {
+  if (!data || data.length < 2) return null;
+  const max = Math.max(...data, 1);
+  const w = 136, h = 28;
+  const step = w / (data.length - 1);
+  const pts = data.map((v, i) => `${(i * step).toFixed(1)},${(h - 3 - (v / max) * (h - 6)).toFixed(1)}`);
+  const line = `M${pts.join(' L')}`;
+  const area = `${line} L${w},${h} L0,${h} Z`;
   return (
-    <label className={`prow${s ? ` ${s}` : ''}`}>
-      <input type="checkbox" className="switch sm" checked={on} disabled={locked} onChange={() => toggle(e.id)} />
-      <img src={e.thumb} alt="" loading="lazy" decoding="async" width="64" height="36" />
-      <span className="ptitle">{e.title}</span>
-      <span className="pmeta">
-        {s === 'save' ? <a href={`${API}/api/file/${st.jid}`} onClick={(ev) => ev.stopPropagation()}>Tap to save</a>
-          : s === 'done' ? (st.mb ? `${st.mb} MB` : 'Saved')
-          : s ? BADGE[s] : e.done ? 'Saved before' : e.duration}
-      </span>
-    </label>
+    <svg className="sparkline" viewBox={`0 0 ${w} ${h}`} width={w} height={h} aria-hidden="true">
+      <defs>
+        <linearGradient id="spkGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="var(--accent2)" stopOpacity="0.45" />
+          <stop offset="100%" stopColor="var(--accent2)" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <path d={area} fill="url(#spkGrad)" />
+      <path d={line} fill="none" stroke="var(--accent2)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+});
+
+const LiveProgress = memo(function LiveProgress({ active }) {
+  const p = useSyncExternalStore(progStore.subscribe, progStore.get);
+  const pct = Math.max(0, Math.min(100, Math.round(p.percent || 0)));
+
+  useEffect(() => {
+    document.title = active ? `${pct}% | Vidgo` : 'Vidgo';
+  }, [active, pct]);
+
+  if (!active) return null;
+
+  const rank = stageRank(p.stage, p.state);
+  const overall = p.qn > 1 ? Math.min(100, ((Math.max(1, p.qi) - 1 + pct / 100) / p.qn) * 100) : pct;
+  const isBusyStage = p.state === 'queued' || p.stage === 'merge' || p.stage === 'connect';
+  const mbText = p.mb_done != null && (p.state === 'running' || p.state === 'sending')
+    ? `${p.mb_done}${p.mb_total ? ` / ${p.mb_total}` : ''} MB`
+    : '';
+  const statusLine = p.state === 'queued'
+    ? `Waiting in queue${p.ahead ? ` (${p.ahead} ahead)` : ''}`
+    : (p.status || 'Connecting...');
+  const peakText = fmtPeak(p.peak_bps);
+
+  return (
+    <div className="dock-prog">
+      <div className="prog-head">
+        <div className="prog-title">
+          <span className={`live-dot${p.state === 'queued' ? ' wait' : ''}`} aria-hidden="true" />
+          <div className="prog-text">
+            <b>{statusLine}</b>
+            <span className="prog-sub">
+              {[p.label, p.detail].filter(Boolean).join(' · ') || 'Synced live'}
+            </span>
+          </div>
+        </div>
+        <div className="prog-right">
+          <Sparkline data={p.speeds} />
+          <div className="prog-pct" aria-live="polite">
+            <span>{pct}</span><small>%</small>
+          </div>
+        </div>
+      </div>
+
+      <div className={`neo-track${isBusyStage ? ' shimmer' : ''}`} role="progressbar" aria-valuenow={pct} aria-valuemin="0" aria-valuemax="100">
+        <div className="neo-fill" style={{ transform: `scaleX(${Math.max(pct, 2) / 100})` }} />
+        <div className="neo-glow" style={{ left: `${Math.max(2, pct)}%` }} />
+      </div>
+
+      <div className="stepper" aria-hidden="true">
+        {STEPS.map(([key, name], idx) => {
+          const doneStep = idx < rank;
+          const curStep = idx === rank;
+          return (
+            <div key={key} className={`step${doneStep ? ' done' : curStep ? ' cur' : ''}`}>
+              <span className="step-dot">
+                {doneStep ? <Svg d={IC.check} size={11} /> : idx + 1}
+              </span>
+              <span className="step-name">{name}</span>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="stats-bar">
+        {p.speed && (
+          <span className="stat-pill accent"><Svg d={IC.bolt} size={13} />{p.speed}</span>
+        )}
+        {mbText && (
+          <span className="stat-pill"><Svg d={IC.harddrive} size={13} />{mbText}</span>
+        )}
+        {p.eta && (
+          <span className="stat-pill"><Svg d={IC.clock} size={13} />{p.eta} left</span>
+        )}
+        {peakText && !p.speed && p.stage === 'merge' && (
+          <span className="stat-pill muted">Peak {peakText} · FFmpeg processing</span>
+        )}
+        {!mbText && !p.speed && !p.eta && !(peakText && p.stage === 'merge') && (
+          <span className="stat-pill muted">
+            {p.stage === 'merge' ? 'FFmpeg fast-muxing on server' : p.stage === 'save' ? 'Sending file to browser' : 'Real-time sync active'}
+          </span>
+        )}
+      </div>
+
+      {p.qn > 1 && (
+        <div className="batch-bar">
+          <div className="batch-meta">
+            <span>Batch progress</span>
+            <span>{p.qi} / {p.qn} ({Math.round(overall)}%)</span>
+          </div>
+          <div className="overall" aria-hidden="true">
+            <i style={{ transform: `scaleX(${overall / 100})` }} />
+          </div>
+        </div>
+      )}
+    </div>
   );
 });
 
@@ -80,12 +252,16 @@ export default function App() {
   const [limit, setLimit] = useState(SAVED.limit || '0');
   const [cover, setCover] = useState(SAVED.cover ?? true);
   const [notify, setNotify] = useState(SAVED.notify ?? false);
+  const [turbo, setTurbo] = useState(SAVED.turbo ?? true);
+  const [sponsorblock, setSponsorblock] = useState(SAVED.sponsorblock ?? false);
   const [fetchList, setFetchList] = useState(false);
   const [sub, setSub] = useState('');
   const [clip, setClip] = useState(false);
   const [start, setStart] = useState('');
   const [end, setEnd] = useState('');
+  const [quickInfo, setQuickInfo] = useState(null);
   const [info, setInfo] = useState(null);
+  const [infoBusy, setInfoBusy] = useState(false);
   const [pl, setPl] = useState(null);
   const [scope, setScope] = useState('video');
   const [picked, setPicked] = useState(() => new Set());
@@ -94,32 +270,47 @@ export default function App() {
   const [pending, setPending] = useState([]);
   const [server, setServer] = useState({ up: null });
   const [phase, setPhase] = useState('idle');
-  const [prog, setProg] = useState(IDLE);
-  const [q, setQ] = useState({ i: 0, n: 0 });
   const [msg, setMsg] = useState(null);
   const [history, setHistory] = useState(() => load('vidgo_history', []));
   const [theme, setTheme] = useState(() => load('vidgo_theme', window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
-  
-  // NEW: State to control Settings & History Modal
-  const [showSettings, setShowSettings] = useState(false);
 
-  const cur = useRef({});
+  // Lazy Modal & YouTube Search States
+  const [settingsTab, setSettingsTab] = useState(null);
+  const [ytFull, setYtFull] = useState(false);
+  const [fsQuery, setFsQuery] = useState('');
+  const [searchDismissed, setSearchDismissed] = useState(false);
+
+  const inputRef = useRef(null);
+  const cur = useRef({ ac: null, es: null, jid: null });
+  const pickedSearchRef = useRef(null);
   const stop = useRef(false);
   const lock = useRef(null);
   const done = useRef(new Set(load('vidgo_done', [])));
   const busy = phase === 'processing';
-  const pct = Math.round(prog.percent || 0);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem('vidgo_theme', JSON.stringify(theme));
-    document.querySelector('meta[name=theme-color]')?.setAttribute('content', theme === 'dark' ? '#080a17' : '#e6eafc');
+    document.querySelector('meta[name=theme-color]')?.setAttribute('content', theme === 'dark' ? '#070914' : '#e8ecff');
   }, [theme]);
   useEffect(() => { localStorage.setItem('vidgo_history', JSON.stringify(history)); }, [history]);
   useEffect(() => {
-    localStorage.setItem('vidgo_prefs', JSON.stringify({ format, abr, limit, cover, notify }));
-  }, [format, abr, limit, cover, notify]);
-  useEffect(() => { document.title = busy ? `${pct}% | Vidgo` : 'Vidgo'; }, [busy, pct]);
+    localStorage.setItem('vidgo_prefs', JSON.stringify({ format, abr, limit, cover, notify, turbo, sponsorblock }));
+  }, [format, abr, limit, cover, notify, turbo, sponsorblock]);
+
+  // Press '/' anywhere on desktop to jump straight to the smart search/link box
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (settingsTab || ytFull || busy) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      e.preventDefault();
+      inputRef.current?.focus();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [settingsTab, ytFull, busy]);
 
   useEffect(() => {
     if (!busy) return undefined;
@@ -151,75 +342,180 @@ export default function App() {
     return () => { dead = true; };
   }, []);
 
-  const urls = useMemo(() => text.split(/\s+/).filter(Boolean), [text]);
-  const multi = urls.length > 1;
-  const single = urls.length === 1 ? urls[0] : '';
+  // Smart Input Detection: separates YouTube URLs from song/movie search queries
+  const ytLinks = useMemo(() => {
+    const tokens = text.split(/\s+/).filter(Boolean);
+    return tokens.filter((u) => {
+      const p = parse(u);
+      return Boolean(p.vid || p.list);
+    });
+  }, [text]);
+
+  const multi = ytLinks.length > 1;
+  const single = ytLinks.length === 1 ? ytLinks[0] : '';
+  const isSearchText = useMemo(() => {
+    const t = text.trim();
+    return t.length >= 2 && ytLinks.length === 0 && !/^https?:\/\//i.test(t) && !t.includes('\n');
+  }, [text, ytLinks]);
+
+  const showInlineSearch = isSearchText && !searchDismissed && !ytFull && !busy;
   const maxH = server.max_height || 2160;
 
+  // Dynamic Smart Mode indicator for the input bar
+  const inputMode = useMemo(() => {
+    if (multi) return { key: 'multi', icon: IC.list, label: `${ytLinks.length} links` };
+    if (single) {
+      const { vid, list } = parse(single);
+      if (list && (fetchList || !vid)) return { key: 'playlist', icon: IC.list, label: 'Playlist' };
+      return { key: 'link', icon: IC.link, label: 'Video link' };
+    }
+    if (isSearchText) return { key: 'search', icon: IC.search, label: 'YouTube Search' };
+    return { key: 'idle', icon: IC.search, label: '' };
+  }, [multi, ytLinks.length, single, fetchList, isSearchText]);
+
+  // 2-Stage Ultra-Fast Fetch (0ms preview -> ~150ms oEmbed -> background exact MB info)
   useEffect(() => {
     setInfo(null); setPl(null); setSub(''); setScope('video'); setRows({}); setFailed([]); setPending([]);
     const { vid, list } = parse(single);
-    if (!vid && !list) { setPhase((p) => (p === 'fetching' ? 'idle' : p)); return undefined; }
-    
+    if (!vid && !list) {
+      setQuickInfo(null);
+      setInfoBusy(false);
+      setPhase((p) => (p === 'fetching' ? 'idle' : p));
+      return undefined;
+    }
+
     let dead = false;
-    setPhase('fetching');
+    const ac = new AbortController();
+    const doList = list && (fetchList || !vid);
+    const doVid = vid && (!fetchList || !list);
+
     setMsg(null);
-    
+    const fromSearch = pickedSearchRef.current && pickedSearchRef.current.id === vid ? pickedSearchRef.current : null;
+    pickedSearchRef.current = null;
+
+    if (doVid) {
+      setQuickInfo({
+        vid, quick: true,
+        title: fromSearch?.title || 'Fetching details...',
+        channel: fromSearch?.channel || '',
+        duration: fromSearch?.duration || '',
+        views: fromSearch?.views || null,
+        thumb: fromSearch?.thumb || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+        thumbnail: `https://i.ytimg.com/vi/${vid}/maxresdefault.jpg`,
+      });
+      setInfoBusy(true);
+    } else {
+      setQuickInfo(null);
+    }
+
+    if (doList) setPhase('fetching');
+
     const t = setTimeout(async () => {
       const tasks = [];
-      const doList = list && (fetchList || !vid);
-      const doVid = vid && (!fetchList || !list);
 
       if (doVid) {
-        tasks.push(axios.post(`${API}/api/info`, { url: single }).then(({ data }) => {
-          if (dead) return;
-          setInfo(data);
-          const vs = data.options.map((o) => o.v);
-          const ok = vs.filter((v) => v <= 1080);
-          if (vs.length) setQuality(String(ok.length ? Math.max(...ok) : Math.min(...vs)));
-          setScope('video');
-        }));
+        if (!fromSearch) {
+          axios.post(`${API}/api/quick`, { url: single }, { signal: ac.signal, timeout: 8000 })
+            .then(({ data }) => {
+              if (dead) return;
+              if (!data.quick && data.options) {
+                setInfo(data);
+                setQuickInfo(null);
+                setInfoBusy(false);
+                const vs = data.options.map((o) => o.v);
+                const ok = vs.filter((v) => v <= 1080);
+                if (vs.length) setQuality(String(ok.length ? Math.max(...ok) : Math.min(...vs)));
+              } else {
+                setQuickInfo(data);
+              }
+            })
+            .catch(() => { /* silent */ });
+        }
+
+        tasks.push(
+          axios.post(`${API}/api/info`, { url: single }, { signal: ac.signal }).then(({ data }) => {
+            if (dead) return;
+            setInfo(data);
+            setQuickInfo(null);
+            const vs = data.options.map((o) => o.v);
+            const ok = vs.filter((v) => v <= 1080);
+            if (vs.length) setQuality(String(ok.length ? Math.max(...ok) : Math.min(...vs)));
+            setScope('video');
+          }).finally(() => { if (!dead) setInfoBusy(false); })
+        );
       }
+
       if (doList) {
-        tasks.push(axios.post(`${API}/api/playlist`, { url: single }).then(({ data }) => {
-          if (dead) return;
-          const entries = data.entries.map((e) => ({ ...e, done: done.current.has(e.id) }));
-          setPl({ ...data, entries });
-          setPicked(new Set(entries.filter((e) => !e.done).map((e) => e.id)));
-          setScope('playlist');
-        }));
+        tasks.push(
+          axios.post(`${API}/api/playlist`, { url: single }, { signal: ac.signal }).then(({ data }) => {
+            if (dead) return;
+            const entries = data.entries.map((e) => ({ ...e, done: done.current.has(e.id) }));
+            setPl({ ...data, entries });
+            setPicked(new Set(entries.filter((e) => !e.done).map((e) => e.id)));
+            setScope('playlist');
+          })
+        );
       }
 
       const res = await Promise.allSettled(tasks);
       if (dead) return;
-      if (res.every((r) => r.status === 'rejected')) {
+      if (res.length && res.every((r) => r.status === 'rejected' && !axios.isCancel(r.reason))) {
         setMsg({ type: 'error', text: res[0].reason?.response?.data?.message || 'Cannot reach the server yet. Please wait a moment and try again.' });
       }
-      setPhase('idle');
-    }, 600);
-    return () => { dead = true; clearTimeout(t); };
+      setPhase((p) => (p === 'fetching' ? 'idle' : p));
+    }, fromSearch ? 50 : 160);
+
+    return () => { dead = true; clearTimeout(t); ac.abort(); };
   }, [single, fetchList]);
+
+  const preview = info || quickInfo;
 
   const opts = useMemo(() => {
     const one = single && info;
     if (format === 'mp4') {
-      const base = info?.options?.length ? info.options : DEFAULT_RES.filter((v) => v <= maxH).map((v) => ({ v, mb: null }));
-      return base.map((o) => ({ k: String(o.v), label: `${o.v}p`, tag: TAG[o.v], mb: one ? o.mb : null }));
+      const base = info?.options?.length
+        ? info.options
+        : DEFAULT_RES.filter((v) => v <= maxH).map((v) => ({ v, mb: null, exact: false, fmt_id: null, codec: '' }));
+      return base.map((o) => ({
+        k: String(o.v),
+        label: `${o.v}p`,
+        tag: TAG[o.v] || o.codec || '',
+        codec: o.codec || '',
+        fmt_id: o.fmt_id || null,
+        mb: one ? o.mb : null,
+        exact: Boolean(one && o.exact),
+      }));
     }
     if (format === 'mp3') {
-      return ['320', '192', '128'].map((b) => ({ k: b, label: `${b} kbps`, tag: b === '320' ? 'Best' : b === '128' ? 'Small' : '', mb: one ? +(info.seconds * b / 8 / 1024).toFixed(1) : null }));
+      return ['320', '192', '128'].map((b) => ({
+        k: b,
+        label: `${b} kbps`,
+        tag: b === '320' ? 'Best' : b === '128' ? 'Small' : '',
+        codec: 'MP3',
+        fmt_id: null,
+        mb: one && info.seconds ? +((info.seconds * Number(b) * 1000 / 8 / 1048576) + (cover ? 0.15 : 0)).toFixed(1) : null,
+        exact: false,
+      }));
     }
-    return [{ k: 'orig', label: 'Original', tag: 'No re-encode', mb: one ? info.audio_size : null }];
-  }, [format, info, single, maxH]);
-  
+    return [{
+      k: 'orig',
+      label: 'Original',
+      tag: 'No re-encode',
+      codec: 'M4A',
+      fmt_id: null,
+      mb: one ? info.audio_size : null,
+      exact: Boolean(one && info.audio_exact),
+    }];
+  }, [format, info, single, maxH, cover]);
+
   const current = format === 'mp4' ? quality : format === 'mp3' ? abr : 'orig';
-  const est = opts.find((o) => o.k === current)?.mb;
+  const curOpt = opts.find((o) => o.k === current);
   const pickOpt = (k) => { if (format === 'mp4') setQuality(k); else if (format === 'mp3') setAbr(k); };
 
   const queueItems = useMemo(() => {
     if (multi) {
       const m = new Map();
-      urls.forEach((u) => {
+      ytLinks.forEach((u) => {
         const { vid } = parse(u);
         if (vid && !m.has(vid)) m.set(vid, { id: vid, url: u, title: u, thumb: `https://i.ytimg.com/vi/${vid}/default.jpg` });
       });
@@ -230,16 +526,60 @@ export default function App() {
         .map((e) => ({ id: e.id, url: `https://www.youtube.com/watch?v=${e.id}`, title: e.title, thumb: e.thumb }));
     }
     const { vid } = parse(single);
-    return vid ? [{ id: vid, url: single, title: info?.title || single, thumb: info?.thumb }] : [];
-  }, [multi, urls, scope, pl, picked, single, info]);
+    return vid ? [{ id: vid, url: single, title: preview?.title || single, thumb: preview?.thumb }] : [];
+  }, [multi, ytLinks, scope, pl, picked, single, preview]);
 
   const toggle = useCallback((id) => {
     setPicked((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   }, []);
 
+  const openFullSearch = useCallback(() => {
+    if (isSearchText) setFsQuery(text.trim());
+    setYtFull(true);
+  }, [isSearchText, text]);
+
+  const handleFullSearchChange = useCallback((nextOpen) => {
+    if (nextOpen) {
+      if (isSearchText) setFsQuery(text.trim());
+      setYtFull(true);
+    } else {
+      setYtFull(false);
+    }
+  }, [isSearchText, text]);
+
+  const handleSelectSearch = useCallback((item) => {
+    pickedSearchRef.current = item;
+    setSearchDismissed(false);
+    setYtFull(false);
+    setMsg(null);
+    setText(`https://www.youtube.com/watch?v=${item.id}`);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleClear = useCallback(() => {
+    setText('');
+    setSearchDismissed(false);
+    setMsg(null);
+    inputRef.current?.focus();
+  }, []);
+
+  const handleSmartSearchBtn = useCallback(() => {
+    if (isSearchText) {
+      if (showInlineSearch) {
+        setFsQuery(text.trim());
+        setYtFull(true);
+      } else {
+        setSearchDismissed(false);
+      }
+    } else {
+      openFullSearch();
+    }
+  }, [isSearchText, showInlineSearch, text, openFullSearch]);
+
   const paste = async () => {
     try {
       const t = await navigator.clipboard.readText();
+      setSearchDismissed(false);
       setText((x) => (x.trim() ? `${x.trim()}\n${t}` : t));
     } catch { setMsg({ type: 'error', text: 'Allow clipboard access, or long-press in the box to paste.' }); }
   };
@@ -255,53 +595,148 @@ export default function App() {
     setHistory((h) => [{
       id: Date.now() + Math.random(), url: it.url, title: it.title, thumb: it.thumb, size: res.size,
       type: format === 'mp4' ? `${quality}p video` : format === 'mp3' ? `MP3 ${abr}k` : 'M4A',
-    }, ...h].slice(0, 12));
+    }, ...h].slice(0, 16));
   };
 
-  const runItem = async (item, label, extra) => {
+  const watchJob = (jid, label, qi, qn, signal) => new Promise((resolve, reject) => {
+    let lastSeq = -1;
+    let settled = false;
+    let triggeredSave = false;
+    let saveTimer = null;
+    let readySnap = null;
+    let pollMode = false;
+    let es = null;
+
+    const cleanup = () => {
+      if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+      const openEs = es;
+      if (openEs) { openEs.close(); es = null; }
+      if (cur.current.es === openEs) cur.current.es = null;
+      signal.removeEventListener('abort', onAbort);
+    };
+
+    const finish = (val, isErr = false) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      isErr ? reject(val) : resolve(val);
+    };
+
+    const onAbort = () => finish(cancelErr(), true);
+    signal.addEventListener('abort', onAbort);
+
+    const triggerBrowserSave = (snap) => {
+      if (triggeredSave) return;
+      triggeredSave = true;
+      readySnap = snap;
+      progStore.set({ ...snap, label, qi, qn, stage: 'save', status: 'Sending to your device', detail: snap.size ? `${snap.size} MB` : '' });
+      const a = document.createElement('a');
+      a.href = `${API}/api/file/${jid}`;
+      a.download = '';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      saveTimer = setTimeout(() => {
+        finish({ jid, saved: false, size: readySnap.size, name: readySnap.name, note: readySnap.note });
+      }, 10000);
+    };
+
+    const handleSnap = (s) => {
+      if (settled || stop.current) return;
+      if (typeof s.seq === 'number' && s.seq < lastSeq) return;
+      if (typeof s.seq === 'number') lastSeq = s.seq;
+
+      progStore.set({ ...s, label, qi, qn });
+
+      if (s.state === 'error') return finish(new Error(s.error || 'Download failed.'), true);
+      if (s.state === 'cancelled') return finish(cancelErr(), true);
+      if (s.state === 'ready' && !triggeredSave) {
+        triggerBrowserSave(s);
+        return;
+      }
+      if (triggeredSave && (s.state === 'sending' || s.state === 'delivered')) {
+        return finish({
+          jid, saved: true,
+          size: s.size ?? readySnap?.size,
+          name: s.name ?? readySnap?.name,
+          note: s.note ?? readySnap?.note,
+        });
+      }
+    };
+
+    const startPollingFallback = async () => {
+      if (pollMode || settled) return;
+      pollMode = true;
+      if (es) { es.close(); es = null; }
+      let fails = 0;
+      while (!settled && !stop.current) {
+        try {
+          const { data: s } = await axios.get(`${API}/api/status/${jid}`, { signal });
+          fails = 0;
+          handleSnap(s);
+          if (settled) break;
+          await sleep(s.state === 'queued' ? 1400 : 500);
+        } catch (e) {
+          if (axios.isCancel(e) || e.cancelled || stop.current) return finish(cancelErr(), true);
+          if (e.response?.status === 404) {
+            if (triggeredSave) {
+              return finish({ jid, saved: true, size: readySnap?.size, name: readySnap?.name, note: readySnap?.note });
+            }
+            return finish(new Error('The server restarted and lost this download. Please try again.'), true);
+          }
+          if (++fails > 6) return finish(new Error('Connection lost. Check your internet and try again.'), true);
+          await sleep(1000);
+        }
+      }
+    };
+
+    if (typeof EventSource !== 'undefined') {
+      try {
+        es = new EventSource(`${API}/api/events/${jid}`);
+        cur.current.es = es;
+        let errStreak = 0;
+
+        es.onmessage = (ev) => {
+          errStreak = 0;
+          try { handleSnap(JSON.parse(ev.data)); } catch { /* ignore */ }
+        };
+
+        es.addEventListener('gone', () => {
+          if (triggeredSave) {
+            finish({ jid, saved: true, size: readySnap?.size, name: readySnap?.name, note: readySnap?.note });
+          } else {
+            finish(new Error('The server restarted and lost this download. Please try again.'), true);
+          }
+        });
+
+        es.onerror = () => {
+          if (settled || stop.current) return;
+          if (++errStreak >= 2 || es.readyState === EventSource.CLOSED) {
+            startPollingFallback();
+          }
+        };
+      } catch {
+        startPollingFallback();
+      }
+    } else {
+      startPollingFallback();
+    }
+  });
+
+  const runItem = async (item, label, qi, qn, extra) => {
     const ac = new AbortController();
-    cur.current = { ac, jid: null };
+    cur.current = { ac, es: null, jid: null };
     const { signal } = ac;
-    const body = { url: item.url, format, quality, abr, limit, cover, sub: format === 'mp4' ? sub : '', ...extra };
+    const lockedId = !multi && scope === 'video' && format === 'mp4' ? curOpt?.fmt_id : undefined;
+    const body = {
+      url: item.url, format, quality, abr, limit, cover, turbo, sponsorblock,
+      fmt_id: lockedId,
+      sub: format === 'mp4' ? sub : '', ...extra,
+    };
     const { data } = await axios.post(`${API}/api/download`, body, { signal });
     const jid = data.job;
     cur.current.jid = jid;
-    let fails = 0, wait = 900, s = null;
-    for (;;) {
-      if (stop.current) throw cancelErr();
-      try {
-        ({ data: s } = await axios.get(`${API}/api/status/${jid}`, { signal }));
-        fails = 0;
-        setProg({ ...IDLE, ...s, label });
-        if (s.state === 'ready') break;
-        if (s.state === 'error') throw new Error(s.error || 'Download failed.');
-        if (s.state === 'cancelled') throw cancelErr();
-        wait = s.state === 'queued' ? 2000 : 900;
-      } catch (e) {
-        if (axios.isCancel(e) || e.cancelled) throw cancelErr();
-        if (!e.isAxiosError) throw e;
-        if (e.response?.status === 404) throw new Error('The server restarted and lost this download. Please try again.');
-        if (++fails > 6) throw new Error('Connection lost. Check your internet and try again.');
-      }
-      await sleep(wait);
-    }
-    setProg({ ...IDLE, ...s, label, status: 'Sending to your device' });
-    const a = document.createElement('a');
-    a.href = `${API}/api/file/${jid}`;
-    a.download = '';
-    document.body.appendChild(a); a.click(); a.remove();
-    let saved = false;
-    for (let t = 0; t < 12 && !saved && !stop.current; t++) {
-      await sleep(1000);
-      try {
-        const { data: z } = await axios.get(`${API}/api/status/${jid}`, { signal });
-        saved = z.state === 'sending' || z.state === 'delivered';
-      } catch (e) {
-        if (e.response?.status === 404) saved = true;
-        else if (axios.isCancel(e)) break;
-      }
-    }
-    return { jid, saved, size: s.size, name: s.name, note: s.note };
+    return watchJob(jid, label, qi, qn, signal);
   };
 
   const runQueue = async (items, extra = {}) => {
@@ -310,16 +745,22 @@ export default function App() {
     setRows(Object.fromEntries(items.map((it) => [it.id, { s: 'wait' }])));
     let ok = 0, unsaved = 0, lastErr = '', note = '';
     const bad = [];
+
     for (let i = 0; i < items.length && !stop.current; i++) {
       const it = items[i];
-      const label = items.length > 1 ? `Video ${i + 1} of ${items.length}` : '';
-      setQ({ i: i + 1, n: items.length });
-      setProg({ ...IDLE, status: 'Connecting', label });
+      const qi = i + 1, qn = items.length;
+      const label = qn > 1 ? `Video ${qi} of ${qn}` : '';
+      progStore.set({
+        resetSpeeds: true, state: 'running', stage: 'connect', percent: 1,
+        status: 'Connecting to server', detail: turbo ? 'Turbo engine' : 'Starting job', label, qi, qn,
+      });
       setRows((r) => ({ ...r, [it.id]: { s: 'run' } }));
+
       let res = null;
       for (let a = 0; a < 2 && !res && !stop.current; a++) {
-        try { res = await runItem(it, label, extra); }
-        catch (e) {
+        try {
+          res = await runItem(it, label, qi, qn, extra);
+        } catch (e) {
           if (e.cancelled || axios.isCancel(e)) break;
           lastErr = e.response?.data?.message || e.message;
           const transient = e.isAxiosError || /restarted|Connection lost/.test(e.message);
@@ -327,17 +768,22 @@ export default function App() {
           else if (!transient) break;
         }
       }
+
       if (res) {
         ok++;
         if (res.note) note = res.note;
         remember(it, res);
-        if (!res.saved) { unsaved++; setPending((p) => [...p, { jid: res.jid, name: res.name, size: res.size }]); }
+        if (!res.saved) {
+          unsaved++;
+          setPending((p) => [...p, { jid: res.jid, name: res.name, size: res.size }]);
+        }
         setRows((r) => ({ ...r, [it.id]: res.saved ? { s: 'done', mb: res.size } : { s: 'save', jid: res.jid } }));
       } else if (!stop.current) {
         bad.push(it);
         setRows((r) => ({ ...r, [it.id]: { s: 'fail' } }));
       }
     }
+
     setFailed(bad);
     if (stop.current) {
       setRows((r) => Object.fromEntries(Object.entries(r).filter(([, v]) => v.s !== 'run' && v.s !== 'wait')));
@@ -349,15 +795,17 @@ export default function App() {
     } else {
       setMsg({ type: ok ? 'info' : 'error', text: ok ? `${ok} of ${items.length} saved. ${bad.length} failed: ${lastErr}` : lastErr });
     }
+
     if (ok && notify && !stop.current) {
       chime();
       if ('Notification' in window && Notification.permission === 'granted') new Notification('Vidgo', { body: 'Your download is ready.' });
     }
-    setPhase('idle'); setProg(IDLE); setQ({ i: 0, n: 0 });
+    progStore.reset();
+    setPhase('idle');
   };
 
   const download = () => {
-    if (!queueItems.length) return setMsg({ type: 'error', text: 'Paste a YouTube link first.' });
+    if (!queueItems.length) return setMsg({ type: 'error', text: 'Paste a YouTube link or pick a video from search.' });
     const useClip = clip && !multi && scope === 'video';
     const s = toSec(start), e = toSec(end);
     if (useClip && (s === null || e === null || e <= s)) {
@@ -368,15 +816,15 @@ export default function App() {
 
   const cancel = () => {
     stop.current = true;
-    const { ac, jid } = cur.current;
+    const { ac, es, jid } = cur.current;
+    if (es) es.close();
     if (jid) axios.post(`${API}/api/cancel`, { job: jid }).catch(() => {});
     ac?.abort();
   };
 
   const count = queueItems.length;
-  const overall = q.n > 1 ? Math.min(100, ((q.i - 1 + pct / 100) / q.n) * 100) : pct;
-  const mbText = prog.mb_done != null && prog.state === 'running' ? `${prog.mb_done}${prog.mb_total ? ` of ~${prog.mb_total}` : ''} MB` : '';
-  const dlLabel = `Download${count > 1 ? ` ${count} videos` : ''}${est ? ` | ${est} MB` : ''}`;
+  const mbFormatted = curOpt ? fmtMb(curOpt.mb, curOpt.exact) : null;
+  const dlLabel = `Download${count > 1 ? ` ${count} videos` : ''}${mbFormatted ? ` · ${mbFormatted}` : ''}`;
   const hasSubs = single && info?.subs?.length;
 
   return (
@@ -384,70 +832,209 @@ export default function App() {
       <div className="aurora" aria-hidden="true"><i /><i /><i /></div>
 
       <header className="appbar glass">
-        <div className="brand"><span className={`reel${busy ? ' spin' : ''}`} aria-hidden="true" /><h1>Vidgo</h1></div>
+        <div className="brand">
+          <span className={`reel${busy ? ' spin' : ''}`} aria-hidden="true" />
+          <h1>Vidgo</h1>
+          {turbo && <span className="turbo-badge" title="Turbo download engine active">TURBO</span>}
+        </div>
         <div className="bar-right">
           <span className={`status ${server.up ? 'ok' : 'wait'}`}>{server.up ? 'Online' : 'Connecting'}</span>
-          {/* Main Settings Button in Header */}
-          <button className="icon-btn" onClick={() => setShowSettings(true)} aria-label="Settings and History">
-            <Svg d={IC.sliders} />
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={busy}
+            onClick={openFullSearch}
+            aria-label="Search YouTube"
+            title="Explore & Search YouTube"
+          >
+            <Svg d={IC.search} size={20} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn has-badge"
+            onClick={() => setSettingsTab('history')}
+            aria-label="Recent downloads"
+            title="Recent downloads"
+          >
+            <Svg d={IC.clock} size={20} />
+            {history.length > 0 && <i className="ico-dot" />}
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setSettingsTab('settings')}
+            aria-label="Settings"
+            title="Settings"
+          >
+            <Svg d={IC.sliders} size={20} />
           </button>
         </div>
       </header>
 
-      <div className="layout" style={{ justifyContent: 'center' }}>
-        <div className="main" style={{ margin: '0 auto' }}>
+      <div className="layout">
+        <div className="main">
           <section className={`sec sec-download card glass${busy ? ' busy' : ''}`}>
             {server.up === false && (
               <div className="banner" role="status">Waking up the server. Free hosting sleeps when idle, this can take up to a minute.</div>
             )}
 
             <div className="field">
-              <label className="head" htmlFor="link">Paste a link</label>
-              <div className="row">
-                <textarea id="link" rows={2} inputMode="url" autoCapitalize="off" autoCorrect="off" spellCheck="false"
-                  placeholder="Video, Short or playlist link" value={text} disabled={busy}
-                  onChange={(e) => { setText(e.target.value); setMsg(null); }}
-                  onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !multi && !busy) { e.preventDefault(); download(); } }} />
-                {text ? <button onClick={() => { setText(''); setMsg(null); }} disabled={busy}>Clear</button> : <button onClick={paste}>Paste</button>}
+              <div className="head-row">
+                <label className="head" htmlFor="link">Search YouTube or paste link</label>
+                {inputMode.label ? (
+                  <span className={`mode-chip ${inputMode.key}`}>
+                    <Svg d={inputMode.icon} size={12} /> {inputMode.label}
+                  </span>
+                ) : (
+                  <span className="kbd-hint" aria-hidden="true">Press <kbd>/</kbd> to search</span>
+                )}
               </div>
-              <label className="toggle" style={{ marginTop: '2px' }}>
-                <input type="checkbox" className="switch sm" checked={fetchList} onChange={(e) => setFetchList(e.target.checked)} disabled={busy} />
-                <span className="sub" style={{ fontSize: '0.9rem', color: 'var(--ink)' }}>Download whole playlist (if link has both)</span>
-              </label>
-              <p className="hint" style={{ marginTop: '4px' }}>Tip: paste several links (one per line) to download them one by one.</p>
+
+              {/* Advanced Smart Search & Command Box */}
+              <div className={`smart-box${text ? ' filled' : ''}${busy ? ' locked' : ''}`}>
+                <div className="smart-input-wrap">
+                  <span className={`smart-ico ${inputMode.key}`} aria-hidden="true">
+                    <Svg d={inputMode.icon} size={18} />
+                  </span>
+                  <textarea
+                    ref={inputRef}
+                    id="link"
+                    rows={2}
+                    inputMode="search"
+                    autoCapitalize="off"
+                    autoCorrect="off"
+                    spellCheck="false"
+                    placeholder="Type a song/movie name or paste YouTube link..."
+                    value={text}
+                    disabled={busy}
+                    onChange={(e) => {
+                      setText(e.target.value);
+                      setSearchDismissed(false);
+                      setMsg(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && text && !busy) {
+                        e.preventDefault();
+                        handleClear();
+                      } else if (e.key === 'Enter' && !e.shiftKey && !multi && !busy) {
+                        e.preventDefault();
+                        if (isSearchText) setSearchDismissed(false);
+                        else download();
+                      }
+                    }}
+                  />
+                </div>
+
+                <div className="smart-actions">
+                  {text ? (
+                    <button
+                      type="button"
+                      className="btn-clear"
+                      onClick={handleClear}
+                      disabled={busy}
+                      title="Clear input (Esc)"
+                    >
+                      <span className="btn-ico"><Svg d={IC.x} size={15} /></span>
+                      <span>Clear</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-paste"
+                      onClick={paste}
+                      disabled={busy}
+                      title="Paste link from clipboard"
+                    >
+                      <span className="btn-ico"><Svg d={IC.clip} size={15} /></span>
+                      <span>Paste</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className={`btn-search${showInlineSearch ? ' full-ready' : ''}`}
+                    onClick={handleSmartSearchBtn}
+                    disabled={busy}
+                    title={showInlineSearch ? 'Open Full-Screen YouTube view' : 'Search YouTube'}
+                  >
+                    <span className="btn-ico">
+                      <Svg d={showInlineSearch ? IC.expand : IC.search} size={15} />
+                    </span>
+                    <span>{showInlineSearch ? 'Full View' : isSearchText ? 'Search' : 'Search YT'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="quick-toggles">
+                <label className="toggle">
+                  <input type="checkbox" className="switch sm" checked={fetchList} onChange={(e) => setFetchList(e.target.checked)} disabled={busy} />
+                  <span>Full playlist</span>
+                </label>
+                <label className="toggle" title="10MB chunking + parallel streams for maximum speed">
+                  <input type="checkbox" className="switch sm" checked={turbo} onChange={(e) => setTurbo(e.target.checked)} disabled={busy} />
+                  <span><Svg d={IC.bolt} size={14} /> Turbo</span>
+                </label>
+                <label className="toggle" title="Auto-remove sponsor & promo segments">
+                  <input type="checkbox" className="switch sm" checked={sponsorblock} onChange={(e) => setSponsorblock(e.target.checked)} disabled={busy} />
+                  <span><Svg d={IC.shield} size={14} /> SponsorBlock</span>
+                </label>
+              </div>
+              <p className="hint">Type any song/movie name to search, or paste multiple links (one per line).</p>
             </div>
 
-            {phase === 'fetching' && <div className="skel" aria-label="Loading video details" />}
+            {/* Lazy-Loaded YouTube Search (Inline Normal View OR True Full-Screen View) */}
+            {(showInlineSearch || ytFull) && (
+              <Suspense fallback={<div className="skel" aria-label="Loading YouTube search" />}>
+                <YouTubeSearch
+                  api={API}
+                  query={ytFull ? fsQuery : text.trim()}
+                  onQueryChange={ytFull ? setFsQuery : (v) => { setText(v); setSearchDismissed(false); }}
+                  fullScreen={ytFull}
+                  onFullScreenChange={handleFullSearchChange}
+                  onSelect={handleSelectSearch}
+                  onClose={() => setSearchDismissed(true)}
+                  disabled={busy}
+                />
+              </Suspense>
+            )}
 
-            {!multi && info && (
+            {phase === 'fetching' && !preview && <div className="skel" aria-label="Loading details" />}
+
+            {/* Instant Preview Card (0ms on search click / <150ms on paste) + HD Thumb */}
+            {!multi && preview && scope === 'video' && (
               <div className="preview">
-                <div className="thumb"><img src={info.thumb} alt="" width="320" height="180" /><b>{info.duration}</b></div>
-                <div>
-                  <p className="title" title={info.title}>{info.title}</p>
-                  <p className="sub">{[info.channel, views(info.views), niceDate(info.date)].filter(Boolean).join(' | ')}</p>
-                  <a className="link" href={info.thumbnail || info.thumb} target="_blank" rel="noreferrer">Open thumbnail</a>
+                <div className="thumb">
+                  <img src={preview.thumb} alt="" width="320" height="180" />
+                  {preview.duration && <b>{preview.duration}</b>}
+                </div>
+                <div className="preview-body">
+                  <p className="title" title={preview.title}>{preview.title}</p>
+                  <p className="sub">
+                    {[preview.channel, views(preview.views), niceDate(preview.date)].filter(Boolean).join(' · ') || 'Loading video metadata...'}
+                  </p>
+                  <div className="preview-actions">
+                    <a className="pill-btn" href={`${API}/api/thumb/${preview.vid}`} download>
+                      <Svg d={IC.img} size={14} /> Save HD Thumb
+                    </a>
+                    {infoBusy && <span className="sync-pill"><i />Checking exact sizes...</span>}
+                  </div>
                 </div>
               </div>
             )}
 
+            {/* Lazy-Loaded Playlist Panel */}
             {!multi && pl && scope === 'playlist' && (
-              <div className="plist">
-                <div className="plist-head">
-                  <div>
-                    <p className="title">{pl.title}</p>
-                    <p className="sub">
-                      {pl.entries.length} videos{pl.total > pl.entries.length ? ` (first ${pl.limit} of ${pl.total})` : ''} | {picked.size} selected
-                    </p>
-                  </div>
-                  <div className="row">
-                    <button className="ghost" disabled={busy} onClick={() => setPicked(new Set(pl.entries.map((e) => e.id)))}>All</button>
-                    <button className="ghost" disabled={busy} onClick={() => setPicked(new Set())}>None</button>
-                  </div>
-                </div>
-                <div className="plist-body">
-                  {pl.entries.map((e) => <Row key={e.id} e={e} on={picked.has(e.id)} st={rows[e.id]} locked={busy} toggle={toggle} />)}
-                </div>
-              </div>
+              <Suspense fallback={<div className="skel" aria-label="Loading playlist" />}>
+                <PlaylistPanel
+                  api={API}
+                  pl={pl}
+                  picked={picked}
+                  setPicked={setPicked}
+                  rows={rows}
+                  busy={busy}
+                  toggle={toggle}
+                />
+              </Suspense>
             )}
 
             {multi && (
@@ -460,43 +1047,60 @@ export default function App() {
 
             <div className="seg" style={{ '--i': FORMATS.findIndex(([v]) => v === format), '--n': 3 }} role="group" aria-label="Format">
               {FORMATS.map(([v, l]) => (
-                <button key={v} className={format === v ? 'on' : ''} onClick={() => setFormat(v)} disabled={busy} aria-pressed={format === v}>{l}</button>
+                <button key={v} type="button" className={format === v ? 'on' : ''} onClick={() => setFormat(v)} disabled={busy} aria-pressed={format === v}>{l}</button>
               ))}
             </div>
 
             <div className="field">
-              <span className="head">{format === 'mp4' ? 'Quality' : format === 'mp3' ? 'Audio quality' : 'Audio'}</span>
+              <div className="head-row">
+                <span className="head">{format === 'mp4' ? 'Quality' : format === 'mp3' ? 'Audio quality' : 'Audio'}</span>
+                {infoBusy && <span className="mini-spin">Calculating exact MB...</span>}
+              </div>
               <div className="chips" role="group" aria-label="Quality">
-                {opts.map((o) => (
-                  <button key={o.k} className={`opt${current === o.k ? ' on' : ''}`} disabled={busy} aria-pressed={current === o.k} onClick={() => pickOpt(o.k)}>
-                    <span className="v">{o.label}{o.tag ? <small>{o.tag}</small> : null}</span>
-                    <span className="mb">{o.mb ? `~${o.mb} MB` : '-'}</span>
-                  </button>
-                ))}
+                {opts.map((o) => {
+                  const sz = fmtMb(o.mb, o.exact);
+                  return (
+                    <button key={o.k} type="button" className={`opt${current === o.k ? ' on' : ''}`} disabled={busy} aria-pressed={current === o.k} onClick={() => pickOpt(o.k)}>
+                      <span className="v">{o.label}{o.tag ? <small>{o.tag}</small> : null}</span>
+                      <span className="mb">{sz || (infoBusy ? '...' : '-')}</span>
+                    </button>
+                  );
+                })}
               </div>
               <p className="est">
-                {count > 1 || (scope === 'playlist' && pl) ? 'Each video has its own size. Exact size shows when it is done.'
-                  : est ? `Estimated file size: about ${est} MB` : 'Paste a link to see the file size.'}
+                {count > 1 || (scope === 'playlist' && pl)
+                  ? 'Each video has its own size. Exact size shows when it is done.'
+                  : curOpt?.mb != null
+                    ? `${curOpt.exact ? 'Exact file size' : 'Estimated file size'}: ${fmtMb(curOpt.mb, curOpt.exact)}${curOpt.codec ? ` (${curOpt.codec})` : ''}`
+                    : 'Search a video or paste a link to see exact file sizes.'}
                 {format === 'mp4' && server.up && maxH < 2160 ? ` Server limit: ${maxH}p.` : ''}
               </p>
             </div>
 
             <details className="more">
-              <summary>More options</summary>
+              <summary>More options (Subtitles, Clip Cutter)</summary>
               <div className="more-body">
                 {format === 'mp4' && (
-                  <label className="field">Subtitles (added inside the video)
-                    <select value={sub} onChange={(e) => setSub(e.target.value)} disabled={busy || multi || !hasSubs}>
-                      <option value="">{multi ? 'Single video only' : info && !hasSubs ? 'None available' : 'Off'}</option>
-                      {(hasSubs ? info.subs : []).map((c) => <option key={c} value={c}>{langName(c)}</option>)}
-                    </select>
-                  </label>
+                  <div className="field">
+                    <span>Subtitles (embed inside video or save .SRT)</span>
+                    <div className="sub-row">
+                      <select value={sub} onChange={(e) => setSub(e.target.value)} disabled={busy || multi || !hasSubs}>
+                        <option value="">{multi ? 'Single video only' : info && !hasSubs ? 'None available' : infoBusy ? 'Loading subtitles...' : 'Off'}</option>
+                        {(hasSubs ? info.subs : []).map((c) => <option key={c} value={c}>{langName(c)}</option>)}
+                      </select>
+                      {sub && info?.vid && (
+                        <a className="srt-btn" href={`${API}/api/subtitle/${info.vid}/${sub}`} download>
+                          <Svg d={IC.sub} size={15} /> Save .SRT
+                        </a>
+                      )}
+                    </div>
+                  </div>
                 )}
                 {!multi && scope === 'video' && (
                   <>
                     <label className="toggle">
                       <input type="checkbox" className="switch" checked={clip} onChange={(e) => setClip(e.target.checked)} disabled={busy} />
-                      Download only a part of the video
+                      Download only a part of the video (Clip Cutter)
                     </label>
                     {clip && (
                       <div className="grid2">
@@ -515,20 +1119,8 @@ export default function App() {
             </details>
           </section>
 
-          <div className="dock glass">
-            {busy && (
-              <div className="dock-prog">
-                <div className="dock-top"><b>{prog.label || 'Downloading'}</b><span>{pct}%</span></div>
-                <div className="film" role="progressbar" aria-valuenow={pct} aria-valuemin="0" aria-valuemax="100">
-                  <div className="film-fill" style={{ width: `${pct}%` }} />
-                </div>
-                <div className="meta">
-                  <span>{prog.state === 'queued' ? `Waiting in queue${prog.ahead ? ` (${prog.ahead} ahead)` : ''}` : prog.status}</span>
-                  <span>{[mbText, prog.speed, prog.eta && `${prog.eta} left`].filter(Boolean).join(' | ')}</span>
-                </div>
-                {q.n > 1 && <div className="overall" aria-hidden="true"><i style={{ width: `${overall}%` }} /></div>}
-              </div>
-            )}
+          <div className={`dock glass${busy ? ' active' : ''}`}>
+            <LiveProgress active={busy} />
             {pending.map((p) => (
               <a key={p.jid} className="save" href={`${API}/api/file/${p.jid}`} onClick={() => setPending((x) => x.filter((y) => y.jid !== p.jid))}>
                 Save {p.name}{p.size ? ` (${p.size} MB)` : ''}
@@ -537,77 +1129,43 @@ export default function App() {
             {msg && <div className={`msg ${msg.type}`} role="status">{msg.text}</div>}
             <div className="dock-actions">
               {busy
-                ? <button className="danger" onClick={cancel}>Cancel</button>
-                : <button className="primary" onClick={download} disabled={!count || phase === 'fetching'}>{dlLabel}</button>}
-              {!busy && failed.length > 0 && <button className="ghost" onClick={() => runQueue(failed)}>Retry {failed.length} failed</button>}
+                ? <button type="button" className="danger" onClick={cancel}>Cancel</button>
+                : <button type="button" className="primary" onClick={download} disabled={!count || phase === 'fetching'}>{dlLabel}</button>}
+              {!busy && failed.length > 0 && <button type="button" className="ghost" onClick={() => runQueue(failed)}>Retry {failed.length} failed</button>}
             </div>
           </div>
         </div>
       </div>
 
-      {/* NEW SETTINGS & HISTORY MODAL */}
-      {showSettings && (
-        <div style={{
-          position: 'fixed', inset: 0, zIndex: 100, backgroundColor: 'rgba(0,0,0,0.6)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem',
-          backdropFilter: 'blur(5px)'
-        }} onClick={() => setShowSettings(false)}>
-          
-          <div className="card glass" style={{
-            width: '100%', maxWidth: '480px', maxHeight: '90vh', overflowY: 'auto',
-            padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '2rem', position: 'relative'
-          }} onClick={(e) => e.stopPropagation()}>
-            
-            <button className="icon-btn" style={{ position: 'absolute', top: '1.2rem', right: '1.2rem', opacity: 0.7 }} onClick={() => setShowSettings(false)}>
-              <Svg d={IC.x} />
-            </button>
-            
-            <section className="sec-history">
-              <div className="hist-head" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
-                <h2 style={{ margin: 0, fontSize: '1.1rem' }}>Recent downloads</h2>
-                {history.length > 0 && <button className="ghost sm" onClick={() => setHistory([])}>Clear</button>}
-              </div>
-              {history.length === 0 && <p className="sub">Your finished downloads will show up here.</p>}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
-                {history.map((h) => (
-                  <div key={h.id} className="hitem" style={{ display: 'flex', gap: '1rem', alignItems: 'center' }}>
-                    {h.thumb ? <img src={h.thumb} alt="" loading="lazy" width="72" height="40" style={{ borderRadius: '6px' }} /> : <span className="noimg" />}
-                    <div className="hmeta" style={{ flex: 1, minWidth: 0 }}>
-                      <p title={h.title} style={{ margin: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', fontSize: '0.9rem', fontWeight: 600 }}>{h.title}</p>
-                      <p className="sub" style={{ margin: 0, fontSize: '0.8rem' }}>{h.type}{h.size ? ` | ${h.size} MB` : ''}</p>
-                    </div>
-                    <button className="ghost sm" onClick={() => { setText(h.url); setShowSettings(false); window.scrollTo({ top: 0, behavior: 'smooth' }); }}>Again</button>
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            <div style={{ height: '1px', background: 'var(--border)' }}></div>
-
-            <section className="sec-settings" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              <h2 style={{ margin: 0, fontSize: '1.1rem' }}>Settings</h2>
-              <label className="set-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span>Dark theme</span>
-                <input type="checkbox" className="switch" checked={theme === 'dark'} onChange={(e) => setTheme(e.target.checked ? 'dark' : 'light')} />
-              </label>
-              <label className="set-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span>Speed limit</span>
-                <select value={limit} onChange={(e) => setLimit(e.target.value)} style={{ width: 'auto', padding: '4px 8px' }}>
-                  {LIMITS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-                </select>
-              </label>
-              <label className="set-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span>Cover art and tags in MP3</span>
-                <input type="checkbox" className="switch" checked={cover} onChange={(e) => setCover(e.target.checked)} />
-              </label>
-              <label className="set-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span>Sound and notification when done</span>
-                <input type="checkbox" className="switch" checked={notify} onChange={(e) => toggleNotify(e.target.checked)} />
-              </label>
-            </section>
-
-          </div>
-        </div>
+      {/* Lazy-Loaded Settings & Downloads Modal */}
+      {settingsTab && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            onClose={() => setSettingsTab(null)}
+            initialTab={settingsTab}
+            server={server}
+            theme={theme}
+            setTheme={setTheme}
+            turbo={turbo}
+            setTurbo={setTurbo}
+            sponsorblock={sponsorblock}
+            setSponsorblock={setSponsorblock}
+            limit={limit}
+            setLimit={setLimit}
+            cover={cover}
+            setCover={setCover}
+            notify={notify}
+            toggleNotify={toggleNotify}
+            history={history}
+            setHistory={setHistory}
+            onPickHistory={(url) => {
+              setText(url);
+              setSearchDismissed(false);
+              setSettingsTab(null);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );
