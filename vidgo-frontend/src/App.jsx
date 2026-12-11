@@ -47,6 +47,31 @@ const fmtPeak = (bps) => {
 
 const fmtMb = (mb, exact) => (mb == null ? null : `${exact ? '' : '~'}${mb} MB`);
 
+const saveBlobFile = (blob, filename) => {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+};
+
+const readBlobError = async (err, fallback) => {
+  try {
+    const data = err?.response?.data;
+    if (data instanceof Blob) {
+      const txt = await data.text();
+      const parsed = JSON.parse(txt);
+      if (parsed?.message) return parsed.message;
+    } else if (data?.message) {
+      return data.message;
+    }
+  } catch { /* ignore parse errors */ }
+  return fallback;
+};
+
 // Isolated progress store so high-frequency SSE ticks NEVER re-render App, Search, or Playlists
 const progStore = (() => {
   let snap = IDLE_PROG;
@@ -256,12 +281,15 @@ export default function App() {
   const [sponsorblock, setSponsorblock] = useState(SAVED.sponsorblock ?? false);
   const [fetchList, setFetchList] = useState(false);
   const [sub, setSub] = useState('');
+  const [subBusy, setSubBusy] = useState(false);
+  const [thumbBusy, setThumbBusy] = useState(false);
   const [clip, setClip] = useState(false);
   const [start, setStart] = useState('');
   const [end, setEnd] = useState('');
   const [quickInfo, setQuickInfo] = useState(null);
   const [info, setInfo] = useState(null);
   const [infoBusy, setInfoBusy] = useState(false);
+  const [exactBusy, setExactBusy] = useState(false);
   const [pl, setPl] = useState(null);
   const [scope, setScope] = useState('video');
   const [picked, setPicked] = useState(() => new Set());
@@ -373,9 +401,10 @@ export default function App() {
     return { key: 'idle', icon: IC.search, label: '' };
   }, [multi, ytLinks.length, single, fetchList, isSearchText]);
 
-  // 2-Stage Ultra-Fast Fetch (0ms preview -> ~150ms oEmbed -> background exact MB info)
+  // 2-Stage Ultra-Fast Exact Fetch (0ms preview -> ~0.4s InnerTube exact MB -> background verify only if needed)
   useEffect(() => {
     setInfo(null); setPl(null); setSub(''); setScope('video'); setRows({}); setFailed([]); setPending([]);
+    setExactBusy(false);
     const { vid, list } = parse(single);
     if (!vid && !list) {
       setQuickInfo(null);
@@ -385,6 +414,8 @@ export default function App() {
     }
 
     let dead = false;
+    let gotInfo = false;
+    let exactStarted = false;
     const ac = new AbortController();
     const doList = list && (fetchList || !vid);
     const doVid = vid && (!fetchList || !list);
@@ -410,6 +441,39 @@ export default function App() {
 
     if (doList) setPhase('fetching');
 
+    const triggerExactVerify = () => {
+      if (dead || exactStarted) return;
+      exactStarted = true;
+      setExactBusy(true);
+      axios.post(`${API}/api/info/exact`, { url: single }, { signal: ac.signal })
+        .then(({ data: exactData }) => {
+          if (dead) return;
+          setInfo(exactData);
+          const vs = (exactData.options || []).map((o) => o.v);
+          if (vs.length) {
+            setQuality((prev) => {
+              if (vs.includes(Number(prev))) return prev;
+              const ok = vs.filter((v) => v <= 1080);
+              return String(ok.length ? Math.max(...ok) : Math.min(...vs));
+            });
+          }
+        })
+        .catch(() => { /* silent: fast data stays usable */ })
+        .finally(() => { if (!dead) setExactBusy(false); });
+    };
+
+    const applyVideoInfo = (data) => {
+      gotInfo = true;
+      setInfo(data);
+      setQuickInfo(null);
+      setInfoBusy(false);
+      const vs = (data.options || []).map((o) => o.v);
+      const ok = vs.filter((v) => v <= 1080);
+      if (vs.length) setQuality(String(ok.length ? Math.max(...ok) : Math.min(...vs)));
+      setScope('video');
+      if (data.needs_exact) triggerExactVerify();
+    };
+
     const t = setTimeout(async () => {
       const tasks = [];
 
@@ -417,14 +481,9 @@ export default function App() {
         if (!fromSearch) {
           axios.post(`${API}/api/quick`, { url: single }, { signal: ac.signal, timeout: 8000 })
             .then(({ data }) => {
-              if (dead) return;
+              if (dead || gotInfo) return;
               if (!data.quick && data.options) {
-                setInfo(data);
-                setQuickInfo(null);
-                setInfoBusy(false);
-                const vs = data.options.map((o) => o.v);
-                const ok = vs.filter((v) => v <= 1080);
-                if (vs.length) setQuality(String(ok.length ? Math.max(...ok) : Math.min(...vs)));
+                applyVideoInfo(data);
               } else {
                 setQuickInfo(data);
               }
@@ -435,12 +494,7 @@ export default function App() {
         tasks.push(
           axios.post(`${API}/api/info`, { url: single }, { signal: ac.signal }).then(({ data }) => {
             if (dead) return;
-            setInfo(data);
-            setQuickInfo(null);
-            const vs = data.options.map((o) => o.v);
-            const ok = vs.filter((v) => v <= 1080);
-            if (vs.length) setQuality(String(ok.length ? Math.max(...ok) : Math.min(...vs)));
-            setScope('video');
+            applyVideoInfo(data);
           }).finally(() => { if (!dead) setInfoBusy(false); })
         );
       }
@@ -463,12 +517,13 @@ export default function App() {
         setMsg({ type: 'error', text: res[0].reason?.response?.data?.message || 'Cannot reach the server yet. Please wait a moment and try again.' });
       }
       setPhase((p) => (p === 'fetching' ? 'idle' : p));
-    }, fromSearch ? 50 : 160);
+    }, fromSearch ? 40 : 120);
 
     return () => { dead = true; clearTimeout(t); ac.abort(); };
   }, [single, fetchList]);
 
   const preview = info || quickInfo;
+  const loadingSize = Boolean(single && (infoBusy || exactBusy));
 
   const opts = useMemo(() => {
     const one = single && info;
@@ -575,6 +630,52 @@ export default function App() {
       openFullSearch();
     }
   }, [isSearchText, showInlineSearch, text, openFullSearch]);
+
+  // Safe Async Subtitle (.SRT) Download — never leaves Vidgo on error
+  const downloadSrt = async () => {
+    if (!info?.vid || !sub || subBusy) return;
+    setSubBusy(true);
+    setMsg(null);
+    try {
+      const res = await axios.get(`${API}/api/subtitle/${info.vid}/${sub}`, {
+        responseType: 'blob',
+        timeout: 25000,
+      });
+      const disp = res.headers?.['content-disposition'] || '';
+      const match = disp.match(/filename="?([^"]+)"?/i);
+      const fname = match?.[1] || `vidgo_${info.vid}_${sub}.srt`;
+      saveBlobFile(res.data, fname);
+      setMsg({ type: 'ok', text: `Subtitle (${langName(sub)} .SRT) saved to downloads.` });
+    } catch (err) {
+      const errText = await readBlobError(err, 'Could not download subtitle right now. Please try again.');
+      setMsg({ type: 'error', text: errText });
+    } finally {
+      setSubBusy(false);
+    }
+  };
+
+  // Safe Async HD Thumbnail Download — stays inside Vidgo cleanly
+  const downloadThumb = async () => {
+    if (!preview?.vid || thumbBusy) return;
+    setThumbBusy(true);
+    setMsg(null);
+    try {
+      const res = await axios.get(`${API}/api/thumb/${preview.vid}`, {
+        responseType: 'blob',
+        timeout: 15000,
+      });
+      const disp = res.headers?.['content-disposition'] || '';
+      const match = disp.match(/filename="?([^"]+)"?/i);
+      const fname = match?.[1] || `vidgo_${preview.vid}_hd.jpg`;
+      saveBlobFile(res.data, fname);
+      setMsg({ type: 'ok', text: 'HD Thumbnail saved to downloads.' });
+    } catch (err) {
+      const errText = await readBlobError(err, 'Could not download HD thumbnail.');
+      setMsg({ type: 'error', text: errText });
+    } finally {
+      setThumbBusy(false);
+    }
+  };
 
   const paste = async () => {
     try {
@@ -970,7 +1071,7 @@ export default function App() {
                   <input type="checkbox" className="switch sm" checked={fetchList} onChange={(e) => setFetchList(e.target.checked)} disabled={busy} />
                   <span>Full playlist</span>
                 </label>
-                <label className="toggle" title="10MB chunking + parallel streams for maximum speed">
+                <label className="toggle" title="Fast chunking + parallel streams for maximum speed">
                   <input type="checkbox" className="switch sm" checked={turbo} onChange={(e) => setTurbo(e.target.checked)} disabled={busy} />
                   <span><Svg d={IC.bolt} size={14} /> Turbo</span>
                 </label>
@@ -1000,7 +1101,7 @@ export default function App() {
 
             {phase === 'fetching' && !preview && <div className="skel" aria-label="Loading details" />}
 
-            {/* Instant Preview Card (0ms on search click / <150ms on paste) + HD Thumb */}
+            {/* Instant Preview Card + Safe HD Thumb */}
             {!multi && preview && scope === 'video' && (
               <div className="preview">
                 <div className="thumb">
@@ -1013,10 +1114,19 @@ export default function App() {
                     {[preview.channel, views(preview.views), niceDate(preview.date)].filter(Boolean).join(' · ') || 'Loading video metadata...'}
                   </p>
                   <div className="preview-actions">
-                    <a className="pill-btn" href={`${API}/api/thumb/${preview.vid}`} download>
-                      <Svg d={IC.img} size={14} /> Save HD Thumb
-                    </a>
-                    {infoBusy && <span className="sync-pill"><i />Checking exact sizes...</span>}
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      onClick={downloadThumb}
+                      disabled={thumbBusy}
+                    >
+                      <Svg d={IC.img} size={14} /> {thumbBusy ? 'Saving...' : 'Save HD Thumb'}
+                    </button>
+                    {loadingSize && (
+                      <span className="sync-pill">
+                        <i />{infoBusy ? 'Fetching qualities...' : 'Verifying exact sizes...'}
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1054,15 +1164,26 @@ export default function App() {
             <div className="field">
               <div className="head-row">
                 <span className="head">{format === 'mp4' ? 'Quality' : format === 'mp3' ? 'Audio quality' : 'Audio'}</span>
-                {infoBusy && <span className="mini-spin">Calculating exact MB...</span>}
+                {loadingSize && (
+                  <span className="mini-spin">
+                    {infoBusy ? 'Fetching exact MB...' : 'Verifying remaining sizes...'}
+                  </span>
+                )}
               </div>
               <div className="chips" role="group" aria-label="Quality">
                 {opts.map((o) => {
                   const sz = fmtMb(o.mb, o.exact);
+                  const isChipLoading = !sz && loadingSize;
                   return (
                     <button key={o.k} type="button" className={`opt${current === o.k ? ' on' : ''}`} disabled={busy} aria-pressed={current === o.k} onClick={() => pickOpt(o.k)}>
                       <span className="v">{o.label}{o.tag ? <small>{o.tag}</small> : null}</span>
-                      <span className="mb">{sz || (infoBusy ? '...' : '-')}</span>
+                      <span className="mb">
+                        {sz || (isChipLoading ? (
+                          <span className="mb-load" aria-label="Calculating exact size">
+                            <i className="mini-ring" /><span>Exact...</span>
+                          </span>
+                        ) : '-')}
+                      </span>
                     </button>
                   );
                 })}
@@ -1072,7 +1193,9 @@ export default function App() {
                   ? 'Each video has its own size. Exact size shows when it is done.'
                   : curOpt?.mb != null
                     ? `${curOpt.exact ? 'Exact file size' : 'Estimated file size'}: ${fmtMb(curOpt.mb, curOpt.exact)}${curOpt.codec ? ` (${curOpt.codec})` : ''}`
-                    : 'Search a video or paste a link to see exact file sizes.'}
+                    : loadingSize
+                      ? 'Calculating exact file size for this quality...'
+                      : 'Search a video or paste a link to see exact file sizes.'}
                 {format === 'mp4' && server.up && maxH < 2160 ? ` Server limit: ${maxH}p.` : ''}
               </p>
             </div>
@@ -1089,9 +1212,15 @@ export default function App() {
                         {(hasSubs ? info.subs : []).map((c) => <option key={c} value={c}>{langName(c)}</option>)}
                       </select>
                       {sub && info?.vid && (
-                        <a className="srt-btn" href={`${API}/api/subtitle/${info.vid}/${sub}`} download>
-                          <Svg d={IC.sub} size={15} /> Save .SRT
-                        </a>
+                        <button
+                          type="button"
+                          className="srt-btn"
+                          style={{ border: 0 }}
+                          onClick={downloadSrt}
+                          disabled={busy || subBusy}
+                        >
+                          <Svg d={IC.sub} size={15} /> {subBusy ? 'Saving .SRT...' : 'Save .SRT'}
+                        </button>
                       )}
                     </div>
                   </div>
