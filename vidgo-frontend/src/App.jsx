@@ -190,6 +190,7 @@ const IC = {
   music: 'M9 18V5l12-2v13M9 18a3 3 0 11-6 0 3 3 0 016 0zm12-2a3 3 0 11-6 0 3 3 0 016 0z',
   film: 'M4 5h16a1 1 0 011 1v12a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1zm4 0v14m8-14v14M3 9h5m8 0h5M3 15h5m8 0h5',
   smartphone: 'M7 2h10a2 2 0 012 2v16a2 2 0 01-2 2H7a2 2 0 01-2-2V4a2 2 0 012-2zm5 16h.01',
+  play: 'M8 5v14l11-7z',
 };
 
 const Sparkline = memo(function Sparkline({ data }) {
@@ -345,6 +346,7 @@ export default function App() {
   const [history, setHistory] = useState(() => load('vidgo_history', []));
   const [theme, setTheme] = useState(() => load('vidgo_theme', 'light'));
   const [thumbBroken, setThumbBroken] = useState(false);
+  const [playing, setPlaying] = useState(false);
 
   // Lazy Modal & YouTube Search States
   const [settingsTab, setSettingsTab] = useState(null);
@@ -470,7 +472,7 @@ export default function App() {
 
   // 2-Stage Ultra-Fast Exact Fetch for YouTube + Isolated Social Route for IG/FB/X
   useEffect(() => {
-    setInfo(null); setPl(null); setSub(''); setAudioLang(''); setPreset(''); setThumbBroken(false);
+    setInfo(null); setPl(null); setSub(''); setAudioLang(''); setPreset(''); setThumbBroken(false); setPlaying(false);
     setScope('video'); setRows({}); setFailed([]); setPending([]);
     setExactBusy(false);
     const { vid, list, social } = parse(single);
@@ -1285,23 +1287,74 @@ export default function App() {
 
             {phase === 'fetching' && !preview && <div className="skel" aria-label="Loading details" />}
 
-            {/* Instant Preview Card + Safe HD Thumb */}
+            {/* Instant Preview Card + Click-to-Play YouTube Player + Safe HD Thumb */}
             {!multi && preview && scope === 'video' && (
-              <div className="preview">
-                <div className="thumb">
-                  {preview.thumb && !thumbBroken ? (
-                    <img src={preview.thumb} alt="" width="320" height="180" onError={() => setThumbBroken(true)} />
-                  ) : (
-                    <div className="thumb-fallback"><Svg d={IC.globe} size={28} /></div>
-                  )}
-                  {preview.duration && <b>{preview.duration}</b>}
-                </div>
+              <div className={`preview${playing ? ' is-playing' : ''}`}>
+                {playing && !preview.isSocial && preview.vid ? (
+                  <div className="yt-player-wrap">
+                    <iframe
+                      src={`https://www.youtube-nocookie.com/embed/${preview.vid}?autoplay=1&rel=0&modestbranding=1`}
+                      title={preview.title || 'YouTube preview'}
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                      allowFullScreen
+                    />
+                    <button
+                      type="button"
+                      className="yt-close-btn"
+                      onClick={() => setPlaying(false)}
+                      aria-label="Close video player"
+                      title="Close preview"
+                    >
+                      <Svg d={IC.x} size={14} /> Close
+                    </button>
+                  </div>
+                ) : (
+                  <div
+                    className={`thumb${!preview.isSocial && preview.vid ? ' playable' : ''}`}
+                    onClick={() => { if (!preview.isSocial && preview.vid) setPlaying(true); }}
+                    role={!preview.isSocial && preview.vid ? 'button' : undefined}
+                    tabIndex={!preview.isSocial && preview.vid ? 0 : undefined}
+                    onKeyDown={(e) => {
+                      if (!preview.isSocial && preview.vid && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        setPlaying(true);
+                      }
+                    }}
+                    aria-label={!preview.isSocial && preview.vid ? 'Play video preview' : undefined}
+                  >
+                    {preview.thumb && !thumbBroken ? (
+                      <img src={preview.thumb} alt="" width="320" height="180" onError={() => setThumbBroken(true)} />
+                    ) : (
+                      <div className="thumb-fallback"><Svg d={IC.globe} size={28} /></div>
+                    )}
+                    {!preview.isSocial && preview.vid && (
+                      <span className="play-overlay" aria-hidden="true">
+                        <span className="play-circle">
+                          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                            <path d="M8 5.14v13.72a1 1 0 001.52.85l11.1-6.86a1 1 0 000-1.7L9.52 4.29A1 1 0 008 5.14z" />
+                          </svg>
+                        </span>
+                      </span>
+                    )}
+                    {preview.duration && <b>{preview.duration}</b>}
+                  </div>
+                )}
+
                 <div className="preview-body">
                   <p className="title" title={preview.title}>{preview.title}</p>
                   <p className="sub">
                     {[preview.platform, preview.channel, views(preview.views), niceDate(preview.date)].filter(Boolean).join(' · ') || 'Loading video metadata...'}
                   </p>
                   <div className="preview-actions">
+                    {!preview.isSocial && preview.vid && (
+                      <button
+                        type="button"
+                        className={`pill-btn${playing ? ' on' : ''}`}
+                        onClick={() => setPlaying((p) => !p)}
+                      >
+                        <Svg d={playing ? IC.x : IC.play} size={14} /> {playing ? 'Close Preview' : 'Play'}
+                      </button>
+                    )}
                     {!preview.isSocial && preview.vid && (
                       <button
                         type="button"

@@ -31,6 +31,29 @@ const loadRecent = () => {
 const fmtViews = (n) => (n ? `${new Intl.NumberFormat('en', { notation: 'compact' }).format(n)} views` : '');
 const avatarChar = (ch) => (ch ? ch.trim().charAt(0).toUpperCase() : 'Y');
 
+const renderHighlighted = (text, typed) => {
+  const q = (typed || '').trim().toLowerCase();
+  if (!q) return text;
+  const lower = text.toLowerCase();
+  if (lower.startsWith(q)) {
+    return (
+      <>
+        {text.slice(0, q.length)}
+        <b>{text.slice(q.length)}</b>
+      </>
+    );
+  }
+  const idx = lower.indexOf(q);
+  if (idx === -1) return <b>{text}</b>;
+  return (
+    <>
+      <b>{text.slice(0, idx)}</b>
+      {text.slice(idx, idx + q.length)}
+      <b>{text.slice(idx + q.length)}</b>
+    </>
+  );
+};
+
 const Svg = ({ d, size = 18 }) => (
   <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d={d} />
@@ -112,6 +135,7 @@ export default function YouTubeSearch({
   const [listening, setListening] = useState(false);
 
   const inputRef = useRef(null);
+  const searchWrapRef = useRef(null);
   const recRef = useRef(null);
   const canVoice = typeof window !== 'undefined' && Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
 
@@ -148,8 +172,12 @@ export default function YouTubeSearch({
     document.body.style.overflow = 'hidden';
     const onKey = (e) => {
       if (e.key === 'Escape') {
-        if (showSuggest) setShowSuggest(false);
-        else onFullScreenChange(false);
+        if (showSuggest) {
+          setShowSuggest(false);
+          setActiveIdx(-1);
+        } else {
+          onFullScreenChange(false);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
@@ -160,6 +188,19 @@ export default function YouTubeSearch({
       recRef.current?.stop?.();
     };
   }, [fullScreen, onFullScreenChange, query, showSuggest]);
+
+  // Dismiss suggestions cleanly on outside click / tap (without breaking scroll inside dropdown)
+  useEffect(() => {
+    if (!fullScreen || !showSuggest) return undefined;
+    const onOutside = (e) => {
+      if (searchWrapRef.current && !searchWrapRef.current.contains(e.target)) {
+        setShowSuggest(false);
+        setActiveIdx(-1);
+      }
+    };
+    document.addEventListener('pointerdown', onOutside, true);
+    return () => document.removeEventListener('pointerdown', onOutside, true);
+  }, [fullScreen, showSuggest]);
 
   // Live Autocomplete Suggestions (only in Full-Screen while typing)
   useEffect(() => {
@@ -179,15 +220,42 @@ export default function YouTubeSearch({
           timeout: 4000,
         });
         if (!dead) {
-          setSuggests((data.suggestions || []).slice(0, 7));
+          setSuggests((data.suggestions || []).slice(0, 8));
           setActiveIdx(-1);
         }
       } catch {
         if (!dead) setSuggests([]);
       }
-    }, 160);
+    }, 140);
     return () => { dead = true; clearTimeout(t); ac.abort(); };
   }, [api, localQ, fullScreen, showSuggest]);
+
+  // Merge matching recent searches + live YouTube suggestions (deduplicated)
+  const dropdownItems = useMemo(() => {
+    const q = localQ.trim().toLowerCase();
+    if (!q) return [];
+    const seen = new Set();
+    const out = [];
+
+    for (const r of recent) {
+      const rl = r.toLowerCase();
+      if (rl.includes(q) && !seen.has(rl)) {
+        seen.add(rl);
+        out.push({ text: r, isRecent: true });
+        if (out.length >= 2) break;
+      }
+    }
+
+    for (const s of suggests) {
+      const sl = s.trim().toLowerCase();
+      if (sl && !seen.has(sl)) {
+        seen.add(sl);
+        out.push({ text: s.trim(), isRecent: false });
+        if (out.length >= 8) break;
+      }
+    }
+    return out;
+  }, [localQ, recent, suggests]);
 
   // Debounced, abortable search fetch
   useEffect(() => {
@@ -256,27 +324,41 @@ export default function YouTubeSearch({
     }
     setLocalQ(cleanQ);
     setShowSuggest(false);
+    setActiveIdx(-1);
     onQueryChange(cleanQ);
     setInstantTick((n) => n + 1);
+    inputRef.current?.blur();
+  };
+
+  const fillSuggestion = (val) => {
+    const next = val.trim();
+    setLocalQ(next);
+    setActiveIdx(-1);
+    setShowSuggest(true);
+    onQueryChange(next);
+    inputRef.current?.focus();
   };
 
   const submitFullSearch = (e) => {
     e.preventDefault();
-    if (showSuggest && activeIdx >= 0 && suggests[activeIdx]) {
-      runSearchNow(suggests[activeIdx]);
+    if (showSuggest && activeIdx >= 0 && dropdownItems[activeIdx]) {
+      runSearchNow(dropdownItems[activeIdx].text);
     } else {
       runSearchNow(localQ);
     }
   };
 
   const onInputKeyDown = (e) => {
-    if (!showSuggest || suggests.length === 0) return;
+    if (!showSuggest || dropdownItems.length === 0) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setActiveIdx((i) => (i + 1) % suggests.length);
+      setActiveIdx((i) => (i + 1) % dropdownItems.length);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setActiveIdx((i) => (i <= 0 ? suggests.length - 1 : i - 1));
+      setActiveIdx((i) => (i <= 0 ? dropdownItems.length - 1 : i - 1));
+    } else if (e.key === 'Tab' && activeIdx >= 0 && dropdownItems[activeIdx]) {
+      e.preventDefault();
+      fillSuggestion(dropdownItems[activeIdx].text);
     }
   };
 
@@ -284,6 +366,7 @@ export default function YouTubeSearch({
     setLocalQ('');
     setSuggests([]);
     setShowSuggest(false);
+    setActiveIdx(-1);
     onQueryChange('');
     setInstantTick(0);
     inputRef.current?.focus();
@@ -349,7 +432,7 @@ export default function YouTubeSearch({
         <div className="yt-empty">
           <span className="yt-empty-ico"><Svg d={IC.search} size={26} /></span>
           <p>Search any song, movie, trailer or video</p>
-          <span className="sub">Tap any video to open direct download options (no playback).</span>
+          <span className="sub">Tap any video to preview or download in HD / MP3.</span>
 
           {recent.length > 0 && (
             <div className="yt-recent-wrap">
@@ -434,7 +517,7 @@ export default function YouTubeSearch({
               <Svg d={IC.back} size={20} />
             </button>
 
-            <div className="yt-fs-search-wrap">
+            <div className="yt-fs-search-wrap" ref={searchWrapRef}>
               <form className={`yt-fs-form${localQ ? ' has-text' : ''}${listening ? ' listening' : ''}`} onSubmit={submitFullSearch}>
                 <span className="yt-fs-lead" aria-hidden="true">
                   {loading ? <i className="spin-ring" /> : <Svg d={IC.search} size={17} />}
@@ -444,12 +527,13 @@ export default function YouTubeSearch({
                   type="search"
                   placeholder={listening ? 'Listening... speak now' : 'Search songs, movies, videos...'}
                   value={localQ}
+                  autoComplete="off"
                   onFocus={() => setShowSuggest(true)}
-                  onBlur={() => setTimeout(() => setShowSuggest(false), 160)}
                   onKeyDown={onInputKeyDown}
                   onChange={(e) => {
                     setLocalQ(e.target.value);
                     setShowSuggest(true);
+                    setActiveIdx(-1);
                     setInstantTick(0);
                     onQueryChange(e.target.value);
                   }}
@@ -491,18 +575,39 @@ export default function YouTubeSearch({
               </form>
 
               {/* Live YouTube Autocomplete Dropdown */}
-              {showSuggest && suggests.length > 0 && (
-                <ul className="yt-suggest-box glass" role="listbox">
-                  {suggests.map((s, idx) => (
-                    <li key={s} role="option" aria-selected={idx === activeIdx}>
+              {showSuggest && dropdownItems.length > 0 && (
+                <ul className="yt-suggest-box" role="listbox" aria-label="Search suggestions">
+                  <li className="yt-sug-head" aria-hidden="true">
+                    <span>Suggestions</span>
+                    <span>Tap to search</span>
+                  </li>
+                  {dropdownItems.map((it, idx) => (
+                    <li
+                      key={`${it.isRecent ? 'r' : 's'}-${it.text}`}
+                      className={`yt-sug-row${idx === activeIdx ? ' active' : ''}`}
+                      role="option"
+                      aria-selected={idx === activeIdx}
+                    >
                       <button
                         type="button"
-                        className={`yt-suggest-item${idx === activeIdx ? ' active' : ''}`}
-                        onMouseDown={(e) => { e.preventDefault(); runSearchNow(s); }}
+                        className="yt-suggest-item"
+                        onClick={() => runSearchNow(it.text)}
                       >
-                        <Svg d={IC.search} size={14} />
-                        <span>{s}</span>
-                        <i className="yt-sug-arr"><Svg d={IC.arrowUpLeft} size={13} /></i>
+                        <span className={`yt-sug-ico${it.isRecent ? ' hist' : ''}`} aria-hidden="true">
+                          <Svg d={it.isRecent ? IC.clock : IC.search} size={14} />
+                        </span>
+                        <span className="yt-sug-text">
+                          {renderHighlighted(it.text, localQ)}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="yt-sug-fill"
+                        onClick={() => fillSuggestion(it.text)}
+                        aria-label={`Fill "${it.text}" into search box`}
+                        title="Insert into search box"
+                      >
+                        <Svg d={IC.arrowUpLeft} size={15} />
                       </button>
                     </li>
                   ))}
@@ -562,7 +667,7 @@ export default function YouTubeSearch({
           <span className="yt-badge">YT</span>
           <div>
             <p className="title">Search results</p>
-            <p className="sub">Tap any video to load download options</p>
+            <p className="sub">Tap any video to preview or download</p>
           </div>
         </div>
         <div className="yt-panel-acts">
