@@ -915,7 +915,8 @@ button:disabled, select:disabled, input:disabled, textarea:disabled { opacity: 0
 .set-item:last-child { border-bottom: 0; }
 .set-item.clickable { cursor: pointer; transition: background 0.18s; }
 @media (hover: hover) { .set-item.clickable:hover { background: rgba(67, 92, 255, 0.05); } }
-.set-info { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.set-info { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; }
+.set-info > * { min-width: 0; }
 .set-info b { display: block; font-size: 0.94rem; line-height: 1.25; }
 .set-info .sub { font-size: 0.79rem; line-height: 1.3; }
 
@@ -1194,8 +1195,17 @@ button:disabled, select:disabled, input:disabled, textarea:disabled { opacity: 0
   .sub-row { flex-direction: column; }
   .srt-btn { justify-content: center; min-height: 44px; }
   .yt-grid, .yt-grid.compact { grid-template-columns: 1fr; gap: 12px; }
-  .set-item { flex-wrap: wrap; }
+
+  /* Settings items: switches stay cleanly on the right edge of their own row */
+  .set-item { flex-wrap: nowrap; gap: 10px; padding: 13px 14px; }
+  .set-info { flex: 1; min-width: 0; gap: 10px; }
+  .set-info > * { min-width: 0; }
+  .set-ico { width: 36px; height: 36px; }
+  .set-item .switch { flex: none; margin-left: 6px; }
+  .set-item:has(.theme-pick),
+  .set-item:has(.set-select) { flex-wrap: wrap; row-gap: 10px; }
   .theme-pick, .set-select { margin-left: auto; }
+
   .engine-stats { grid-template-columns: repeat(3, 1fr); gap: 6px; }
   .estat { padding: 8px; }
 

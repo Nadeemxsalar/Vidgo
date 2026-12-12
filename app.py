@@ -1,8 +1,9 @@
 """Vidgo Backend v3.5 — 0.4s Instant Exact MB Engine, Multi-Audio Tracks, Chapters, Social Downloader (IG/FB/X), GIF/Status/Ringtone Presets & Range Downloads."""
 import os, re, time, json, gzip, html, uuid, shutil, hashlib, tempfile, threading, contextlib, mimetypes, importlib.util, subprocess
 import xml.etree.ElementTree as ET
-from urllib.parse import quote, quote_plus
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from urllib.parse import quote, quote_plus, urlparse, parse_qs, unquote
+from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
 from flask import Flask, request, jsonify, Response, send_from_directory, abort, stream_with_context
 from flask_cors import CORS
 import yt_dlp
@@ -39,6 +40,8 @@ os.makedirs(YDL_CACHE, exist_ok=True)
 
 COOKIE_SRC = next((p for p in (os.environ.get('COOKIES_FILE'), '/etc/secrets/cookies.txt',
                                os.path.join(BASE, 'cookies.txt')) if p and os.path.isfile(p)), None)
+IG_COOKIE_SRC = next((p for p in (os.environ.get('IG_COOKIES_FILE'), '/etc/secrets/ig_cookies.txt',
+                                  os.path.join(BASE, 'ig_cookies.txt')) if p and os.path.isfile(p)), None)
 
 def find_ffmpeg():
     if shutil.which('ffmpeg'):
@@ -93,10 +96,11 @@ ANSI = re.compile(r'\x1b\[[0-9;]*m')
 VID = re.compile(r'(?:v=|youtu\.be/|shorts/|live/|embed/)([\w-]{11})')
 LST = re.compile(r'[?&]list=((?:PL|UU|OL|FL|LL|WL|VL)[\w-]{8,62})')
 SOCIAL_PATTERNS = (
-    ('instagram', re.compile(r'https?://(?:www\.|m\.)?instagram\.com/(?:reel|reels|p|tv|stories)/[\w.-]+', re.I), 'Instagram'),
+    ('instagram', re.compile(r'https?://(?:www\.|m\.)?(?:instagram\.com|instagr\.am)/(?:reel|reels|p|tv|stories|share)/[\w.-]+(?:/[\w.-]+)*', re.I), 'Instagram'),
     ('facebook', re.compile(r'https?://(?:www\.|m\.|web\.)?(?:facebook\.com|fb\.watch)/\S+', re.I), 'Facebook'),
     ('twitter', re.compile(r'https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/\S+/status/\d+', re.I), 'X / Twitter'),
 )
+ALLOWED_REDIRECT_SUFFIXES = ('instagram.com', 'instagr.am', 'facebook.com', 'fb.watch', 'fb.com')
 FMT_ID_RE = re.compile(r'^[\w.-]+(?:\+[\w.-]+)?$')
 AUDIO_ID_RE = re.compile(r'^(?:lang:[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,4})?|[\w.-]+)$')
 RANGE_RE = re.compile(r'^bytes=(\d*)-(\d*)$')
@@ -218,7 +222,8 @@ def friendly(e):
     if 'live event' in low or 'premieres' in low: return 'This is a live stream or premiere that is not finished yet.'
     if 'video unavailable' in low or 'removed by the uploader' in low: return 'This video is unavailable or was removed.'
     if '429' in m or 'too many requests' in low: return 'Rate limited right now. Wait 30–60 seconds and retry.'
-    if 'login required' in low or 'instagram' in low and 'login' in low: return 'This social post requires login or is private. Try a public Reel/video link.'
+    if 'login required' in low or ('instagram' in low and ('login' in low or 'empty media' in low or 'rate-limit' in low)):
+        return 'Instagram blocked anonymous access for this link. Try a public /reel/ link or add ig_cookies.txt.'
     if 'sign in' in low or 'not a bot' in low: return 'YouTube wants a sign-in check from this server. Add cookies.txt.'
     if '403' in m: return 'Server refused the file (HTTP 403). Run: python -m pip install -U "yt-dlp[default]"'
     if 'requested format is not available' in low: return 'No downloadable format was found for this video. Update yt-dlp and try again.'
@@ -291,8 +296,114 @@ def base_opts(workdir, for_info=False):
         o['cookiesfrombrowser'] = (os.environ['COOKIES_BROWSER'],)
     return o
 
-def social_opts(for_info=False):
-    """Isolated options for Instagram / Facebook / X — never touches YouTube cookies or extractor_args."""
+# ---- Isolated Social Resolver & Public Embed Fallback (IG / FB / X) --------------------
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+_NO_REDIRECT_OPENER = build_opener(_NoRedirect())
+
+def _is_allowed_social_host(url):
+    try:
+        host = (urlparse(url).hostname or '').lower()
+        return any(host == s or host.endswith('.' + s) for s in ALLOWED_REDIRECT_SUFFIXES)
+    except Exception:
+        return False
+
+def _is_ig_cdn(url):
+    try:
+        host = (urlparse(url).hostname or '').lower()
+        return host.endswith('.cdninstagram.com') or host.endswith('.fbcdn.net')
+    except Exception:
+        return False
+
+def _extract_ig_target(u):
+    if not u:
+        return None
+    parsed = urlparse(u)
+    if 'instagram.com' in (parsed.netloc or '') and '/accounts/login' in (parsed.path or ''):
+        nxt = unquote(parse_qs(parsed.query).get('next', [''])[0])
+        if nxt.startswith('/'):
+            nxt = f'https://www.instagram.com{nxt}'
+        if nxt.startswith('http'):
+            u = nxt
+    m = re.search(r'https?://(?:www\.|m\.)?instagram\.com/(reel|reels|p|tv)/([\w-]+)', u, re.I)
+    if m:
+        kind = 'reel' if m.group(1).lower() in ('reel', 'reels') else m.group(1).lower()
+        return f'https://www.instagram.com/{kind}/{m.group(2)}/'
+    return None
+
+def resolve_social_url(url):
+    """Step-by-step redirect check: Hop 1 par hi real Instagram /reel/ ya /p/ URL nikal leta hai."""
+    if not re.search(r'(?:instagram\.com/share/|instagr\.am/|fb\.watch/)', url, re.I):
+        return url
+    cur = url
+    for _ in range(5):
+        hit = _extract_ig_target(cur)
+        if hit:
+            return hit
+        if not _is_allowed_social_host(cur):
+            break
+        loc = None
+        try:
+            req = Request(cur, headers={'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9'})
+            with _NO_REDIRECT_OPENER.open(req, timeout=6) as r:
+                loc = r.headers.get('Location') or r.geturl()
+        except HTTPError as he:
+            loc = he.headers.get('Location') if he.headers else None
+        except Exception:
+            break
+        if not loc:
+            break
+        if loc.startswith('/'):
+            p = urlparse(cur)
+            loc = f'{p.scheme}://{p.netloc}{loc}'
+        hit = _extract_ig_target(loc)
+        if hit:
+            return hit
+        if loc == cur or not _is_allowed_social_host(loc):
+            break
+        cur = loc
+    return cur
+
+def ig_public_embed_info(target_url):
+    """Public Instagram embed page se direct video fallback (sirf public Reels/posts ke liye)."""
+    m = re.search(r'instagram\.com/(reel|p|tv)/([\w-]+)', target_url, re.I)
+    if not m:
+        return None
+    kind, code = m.group(1).lower(), m.group(2)
+    embed_url = f'https://www.instagram.com/{kind}/{code}/embed/captioned/'
+    raw = http_get_bytes(embed_url, timeout=6).decode('utf-8', errors='ignore')
+
+    vid_m = re.search(r'video_url\\?"\s*:\s*\\?"(https?://[^"\\]+|https?:\\+/\\+/[^"]+?)\\?"', raw)
+    if not vid_m:
+        return None
+    v_url = vid_m.group(1).replace('\\\\/', '/').replace('\\/', '/')
+    v_url = re.sub(r'\\+u0026', '&', v_url)
+    v_url = html.unescape(v_url).rstrip('\\')
+    if not _is_ig_cdn(v_url):
+        return None
+
+    thumb = ''
+    th_m = re.search(r'display_url\\?"\s*:\s*\\?"(https?://[^"\\]+|https?:\\+/\\+/[^"]+?)\\?"', raw)
+    if th_m:
+        t_u = th_m.group(1).replace('\\\\/', '/').replace('\\/', '/')
+        t_u = re.sub(r'\\+u0026', '&', t_u)
+        t_u = html.unescape(t_u).rstrip('\\')
+        if _is_ig_cdn(t_u):
+            thumb = t_u
+
+    cap_m = re.search(r'class="CaptionUsername"[^>]*>([^<]+)<', raw)
+    author = html.unescape(cap_m.group(1)).strip() if cap_m else 'Instagram'
+    return {
+        'title': f'{author} — Instagram {kind.title()}',
+        'channel': author,
+        'thumb': thumb,
+        'direct_url': v_url,
+    }
+
+def social_opts(workdir=None, for_info=False, platform_key=''):
+    """Isolated options for Instagram / Facebook / X — never touches YouTube cookies."""
     o = {
         'quiet': not YT_DEBUG, 'no_warnings': not YT_DEBUG, 'verbose': YT_DEBUG,
         'no_color': True, 'noplaylist': True, 'geo_bypass': True,
@@ -308,6 +419,10 @@ def social_opts(for_info=False):
     }
     if FFMPEG:
         o['ffmpeg_location'] = FFMPEG
+    if platform_key == 'instagram' and IG_COOKIE_SRC and workdir:
+        c = os.path.join(workdir, 'ig_cookies.txt')
+        shutil.copyfile(IG_COOKIE_SRC, c)
+        o['cookiefile'] = c
     return o
 
 # ---- Singleflight TTL Cache (Prevents duplicate concurrent fetches) --------------------
@@ -1126,7 +1241,6 @@ def build_summary_payload(vid, meta, fm, manual_subs, auto_subs, strict_only_exa
             'codec': codec_lbl,
         })
 
-    # Fallback option for social videos whose formats lack explicit resolution metadata
     if is_social and not options:
         best_any = max(fm, key=lambda x: (x.get('filesize') or x.get('tbr') or 0), default=None)
         b_bytes, b_exact = stream_bytes(best_any, secs)
@@ -1333,27 +1447,52 @@ def ytdlp_video_summary(vid):
 
 def social_summary(social):
     """Isolated metadata extractor for Instagram Reels, Facebook & X/Twitter."""
-    with yt_dlp.YoutubeDL({**social_opts(for_info=True), 'skip_download': True}) as y:
-        i = y.extract_info(social['url'], download=False)
-    if i.get('_type') == 'playlist' and i.get('entries'):
-        i = next((e for e in i['entries'] if e), i)
-    fm = i.get('formats') or []
-    secs = int(i.get('duration') or 0)
-    thumb = i.get('thumbnail') or ''
-    meta = {
-        'title': i.get('title') or i.get('description') or f"{social['label']} Video",
-        'channel': i.get('uploader') or i.get('channel') or social['label'],
-        'views': i.get('view_count'),
-        'date': i.get('upload_date') or '',
-        'seconds': secs,
-        'thumb': thumb,
-        'thumbnail': thumb,
-    }
-    return build_summary_payload(
-        social['id'], meta, fm, set(), set(),
-        strict_only_exact=False, engine='social',
-        is_social=True, platform=social['label'],
-    )
+    target_url = resolve_social_url(social['url'])
+    print('SOCIAL RESOLVED:', social['url'], '->', target_url)
+    try:
+        with scratch() as d:
+            with yt_dlp.YoutubeDL({**social_opts(d, for_info=True, platform_key=social['key']), 'skip_download': True}) as y:
+                i = y.extract_info(target_url, download=False)
+        if i.get('_type') == 'playlist' and i.get('entries'):
+            i = next((e for e in i['entries'] if e), i)
+        fm = i.get('formats') or []
+        secs = int(i.get('duration') or 0)
+        thumb = i.get('thumbnail') or ''
+        meta = {
+            'title': i.get('title') or i.get('description') or f"{social['label']} Video",
+            'channel': i.get('uploader') or i.get('channel') or social['label'],
+            'views': i.get('view_count'),
+            'date': i.get('upload_date') or '',
+            'seconds': secs,
+            'thumb': thumb,
+            'thumbnail': thumb,
+        }
+        return build_summary_payload(
+            social['id'], meta, fm, set(), set(),
+            strict_only_exact=False, engine='social',
+            is_social=True, platform=social['label'],
+        )
+    except Exception as ex:
+        if social['key'] == 'instagram':
+            emb = ig_public_embed_info(target_url)
+            if emb:
+                with LOCK:
+                    CACHE['soc_direct:' + social['id']] = (time.time(), emb['direct_url'])
+                meta = {
+                    'title': emb['title'],
+                    'channel': emb['channel'],
+                    'views': None,
+                    'date': '',
+                    'seconds': 0,
+                    'thumb': emb['thumb'],
+                    'thumbnail': emb['thumb'],
+                }
+                return build_summary_payload(
+                    social['id'], meta, [], set(), set(),
+                    strict_only_exact=False, engine='social-embed',
+                    is_social=True, platform=social['label'],
+                )
+        raise ex
 
 def video_summary(vid):
     fast = fast_video_summary(vid)
@@ -1598,7 +1737,7 @@ def run_job(job, p):
         return aid
 
     def build(extras, basic, use_lock=True):
-        o = social_opts(for_info=False) if is_social else base_opts(jobdir, for_info=False)
+        o = social_opts(jobdir, for_info=False, platform_key=p.get('social_key', '')) if is_social else base_opts(jobdir, for_info=False)
         frags = (6 if IS_RENDER else 12) if p['turbo'] else (4 if IS_RENDER else 6)
         o.update(
             outtmpl=f'{jobdir}/%(title).80s.%(ext)s',
@@ -1617,7 +1756,7 @@ def run_job(job, p):
         if is_gif:
             o['format'] = 'bv*[height<=720]/b[height<=720]/b'
         elif p['fmt'] == 'mp4':
-            if basic:
+            if basic or p.get('direct_url'):
                 o['format'] = 'b'
             else:
                 codec = 'vcodec:h264' if (p['q'] <= 1080 or p.get('preset') == 'status') else 'vcodec:vp9'
@@ -1658,8 +1797,9 @@ def run_job(job, p):
             basic=basic,
             done_files=set(),
         )
+        target = p.get('direct_url') or (resolve_social_url(p['target_url']) if is_social else p['target_url'])
         with yt_dlp.YoutubeDL(build(extras, basic, use_lock)) as y:
-            y.download([p['target_url']])
+            y.download([target])
 
     plan = [(True, False, True)]
     if p['cover'] or p['sponsorblock']:
@@ -1770,8 +1910,13 @@ def download():
     locked_fmt_id = req_fid or None
     locked_audio_id = None
     cache_key = ('v:' + vid) if vid else ('soc:' + social['id'])
+    direct_url = None
     with LOCK:
         hit = CACHE.get(cache_key)
+        if social:
+            dhit = CACHE.get('soc_direct:' + social['id'])
+            if dhit:
+                direct_url = dhit[1]
     if hit and fmt != 'gif':
         sm = hit[1]
         if fmt == 'mp4':
@@ -1790,6 +1935,8 @@ def download():
     p = dict(
         vid=vid,
         is_social=bool(social),
+        social_key=social['key'] if social else '',
+        direct_url=direct_url,
         platform=social['label'] if social else 'YouTube',
         target_url=social['url'] if social else f'https://www.youtube.com/watch?v={vid}',
         fmt=fmt,
@@ -1965,7 +2112,8 @@ def health():
         yt_dlp=yt_dlp.version.__version__, render=IS_RENDER,
         ffmpeg=bool(shutil.which('ffmpeg') or FFMPEG), node=bool(shutil.which('node')), deno=bool(shutil.which('deno')),
         ejs=importlib.util.find_spec('yt_dlp_ejs') is not None, clients=YT_CLIENTS or 'default',
-        cookies=bool(COOKIE_SRC), max_height=MAX_HEIGHT, max_playlist=MAX_PLAYLIST, max_mb=MAX_MB, max_jobs=MAX_JOBS,
+        cookies=bool(COOKIE_SRC), ig_cookies=bool(IG_COOKIE_SRC),
+        max_height=MAX_HEIGHT, max_playlist=MAX_PLAYLIST, max_mb=MAX_MB, max_jobs=MAX_JOBS,
         jobs=job_count, cache_items=cache_count, free_mb=int(shutil.disk_usage(TMP).free / 1048576),
     )
 

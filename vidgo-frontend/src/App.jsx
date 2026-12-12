@@ -19,7 +19,7 @@ const VID = /(?:v=|youtu\.be\/|shorts\/|live\/|embed\/)([\w-]{11})/;
 const LST = /[?&]list=((?:PL|UU|OL|FL|LL|WL|VL)[\w-]{8,62})/;
 
 const SOCIAL_PLATFORMS = [
-  ['instagram', /https?:\/\/(?:www\.|m\.)?instagram\.com\/(?:reel|reels|p|tv|stories)\/[\w.-]+/i, 'Instagram'],
+  ['instagram', /https?:\/\/(?:www\.|m\.)?(?:instagram\.com|instagr\.am)\/(?:reel|reels|p|tv|stories|share)\/[\w.-]+(?:\/[\w.-]+)*/i, 'Instagram'],
   ['facebook', /https?:\/\/(?:www\.|m\.|web\.)?(?:facebook\.com|fb\.watch)\/\S+/i, 'Facebook'],
   ['twitter', /https?:\/\/(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/\S+\/status\/\d+/i, 'X / Twitter'],
 ];
@@ -344,12 +344,14 @@ export default function App() {
   const [msg, setMsg] = useState(null);
   const [history, setHistory] = useState(() => load('vidgo_history', []));
   const [theme, setTheme] = useState(() => load('vidgo_theme', 'light'));
+  const [thumbBroken, setThumbBroken] = useState(false);
 
   // Lazy Modal & YouTube Search States
   const [settingsTab, setSettingsTab] = useState(null);
   const [ytFull, setYtFull] = useState(false);
   const [fsQuery, setFsQuery] = useState('');
   const [searchDismissed, setSearchDismissed] = useState(false);
+  const [fetchTick, setFetchTick] = useState(0);
 
   const inputRef = useRef(null);
   const cur = useRef({ ac: null, es: null, jid: null });
@@ -443,6 +445,7 @@ export default function App() {
   const single = mediaLinks.length === 1 ? mediaLinks[0] : '';
   const singleParsed = useMemo(() => (single ? parse(single) : { vid: null, list: null, social: null }), [single]);
   const isSocial = Boolean(singleParsed.social);
+  const hasUrl = /^https?:\/\//i.test(text.trim()) || mediaLinks.length > 0;
 
   const isSearchText = useMemo(() => {
     const t = text.trim();
@@ -467,7 +470,7 @@ export default function App() {
 
   // 2-Stage Ultra-Fast Exact Fetch for YouTube + Isolated Social Route for IG/FB/X
   useEffect(() => {
-    setInfo(null); setPl(null); setSub(''); setAudioLang(''); setPreset('');
+    setInfo(null); setPl(null); setSub(''); setAudioLang(''); setPreset(''); setThumbBroken(false);
     setScope('video'); setRows({}); setFailed([]); setPending([]);
     setExactBusy(false);
     const { vid, list, social } = parse(single);
@@ -539,6 +542,7 @@ export default function App() {
       gotInfo = true;
       setInfo(data);
       setQuickInfo(null);
+      setThumbBroken(false);
       setInfoBusy(false);
       const vs = (data.options || []).map((o) => o.v);
       const ok = vs.filter((v) => v <= 1080);
@@ -588,13 +592,15 @@ export default function App() {
       const res = await Promise.allSettled(tasks);
       if (dead) return;
       if (res.length && res.every((r) => r.status === 'rejected' && !axios.isCancel(r.reason))) {
+        setQuickInfo(null);
+        setInfoBusy(false);
         setMsg({ type: 'error', text: res[0].reason?.response?.data?.message || 'Cannot reach the server yet. Please wait a moment and try again.' });
       }
       setPhase((p) => (p === 'fetching' ? 'idle' : p));
     }, fromSearch ? 40 : 120);
 
     return () => { dead = true; clearTimeout(t); ac.abort(); };
-  }, [single, fetchList]);
+  }, [single, fetchList, fetchTick]);
 
   const preview = info || quickInfo;
   const loadingSize = Boolean(single && (infoBusy || exactBusy));
@@ -701,7 +707,21 @@ export default function App() {
     inputRef.current?.focus();
   }, []);
 
+  // Link pasted -> Fetch that link (NEVER opens YouTube Search); plain text -> YouTube Search
   const handleSmartSearchBtn = useCallback(() => {
+    if (single) {
+      setMsg(null);
+      setFetchTick((n) => n + 1);
+      return;
+    }
+    if (multi) {
+      setMsg({ type: 'info', text: `${mediaLinks.length} links ready — tap Download below.` });
+      return;
+    }
+    if (hasUrl) {
+      setMsg({ type: 'error', text: 'Unsupported link. Paste a YouTube, Instagram, Facebook or X public video link.' });
+      return;
+    }
     if (isSearchText) {
       if (showInlineSearch) {
         setFsQuery(text.trim());
@@ -709,10 +729,10 @@ export default function App() {
       } else {
         setSearchDismissed(false);
       }
-    } else {
-      openFullSearch();
+      return;
     }
-  }, [isSearchText, showInlineSearch, text, openFullSearch]);
+    openFullSearch();
+  }, [single, multi, mediaLinks.length, hasUrl, isSearchText, showInlineSearch, text, openFullSearch]);
 
   // Visual Clip Slider + 1-Click Smart Presets
   const clipStartSec = useMemo(() => {
@@ -1174,6 +1194,8 @@ export default function App() {
                       } else if (e.key === 'Enter' && !e.shiftKey && !multi && !busy) {
                         e.preventDefault();
                         if (isSearchText) setSearchDismissed(false);
+                        else if (single && !info && !infoBusy) setFetchTick((n) => n + 1);
+                        else if (hasUrl && !single) handleSmartSearchBtn();
                         else download();
                       }
                     }}
@@ -1209,13 +1231,21 @@ export default function App() {
                     type="button"
                     className={`btn-search${showInlineSearch ? ' full-ready' : ''}`}
                     onClick={handleSmartSearchBtn}
-                    disabled={busy}
-                    title={showInlineSearch ? 'Open Full-Screen YouTube view' : 'Search YouTube'}
+                    disabled={busy || (Boolean(single) && infoBusy)}
+                    title={hasUrl ? 'Fetch link details' : showInlineSearch ? 'Open Full-Screen YouTube view' : 'Search YouTube'}
                   >
                     <span className="btn-ico">
-                      <Svg d={showInlineSearch ? IC.expand : IC.search} size={15} />
+                      <Svg d={hasUrl ? IC.link : showInlineSearch ? IC.expand : IC.search} size={15} />
                     </span>
-                    <span>{showInlineSearch ? 'Full View' : isSearchText ? 'Search' : 'Search YT'}</span>
+                    <span>
+                      {hasUrl
+                        ? (infoBusy ? 'Loading...' : 'Fetch')
+                        : showInlineSearch
+                          ? 'Full View'
+                          : isSearchText
+                            ? 'Search'
+                            : 'Search YT'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1259,8 +1289,8 @@ export default function App() {
             {!multi && preview && scope === 'video' && (
               <div className="preview">
                 <div className="thumb">
-                  {preview.thumb ? (
-                    <img src={preview.thumb} alt="" width="320" height="180" />
+                  {preview.thumb && !thumbBroken ? (
+                    <img src={preview.thumb} alt="" width="320" height="180" onError={() => setThumbBroken(true)} />
                   ) : (
                     <div className="thumb-fallback"><Svg d={IC.globe} size={28} /></div>
                   )}
