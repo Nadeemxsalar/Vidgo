@@ -1,0 +1,26 @@
+{
+  "name": "Vidgo — Fast Media Downloader",
+  "short_name": "Vidgo",
+  "description": "Fast YouTube, Instagram, Facebook & X video, MP3, clip & GIF downloader.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#e8ecff",
+  "theme_color": "#435cff",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "share_target": {
+    "action": "/",
+    "method": "GET",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url"
+    }
+  }
+}

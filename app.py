@@ -1,5 +1,5 @@
-"""Vidgo Backend v3.4 — 0.4s Instant Exact MB Engine (InnerTube + Exact Verify), Smooth Progress, Anti-429 SRT, Fast Search & Range Downloads."""
-import os, re, time, json, gzip, html, uuid, shutil, tempfile, threading, contextlib, mimetypes, importlib.util, subprocess
+"""Vidgo Backend v3.5 — 0.4s Instant Exact MB Engine, Multi-Audio Tracks, Chapters, Social Downloader (IG/FB/X), GIF/Status/Ringtone Presets & Range Downloads."""
+import os, re, time, json, gzip, html, uuid, shutil, hashlib, tempfile, threading, contextlib, mimetypes, importlib.util, subprocess
 import xml.etree.ElementTree as ET
 from urllib.parse import quote, quote_plus
 from urllib.request import Request, urlopen
@@ -92,11 +92,18 @@ INNERTUBE_PROFILES = (
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 VID = re.compile(r'(?:v=|youtu\.be/|shorts/|live/|embed/)([\w-]{11})')
 LST = re.compile(r'[?&]list=((?:PL|UU|OL|FL|LL|WL|VL)[\w-]{8,62})')
+SOCIAL_PATTERNS = (
+    ('instagram', re.compile(r'https?://(?:www\.|m\.)?instagram\.com/(?:reel|reels|p|tv|stories)/[\w.-]+', re.I), 'Instagram'),
+    ('facebook', re.compile(r'https?://(?:www\.|m\.|web\.)?(?:facebook\.com|fb\.watch)/\S+', re.I), 'Facebook'),
+    ('twitter', re.compile(r'https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/\S+/status/\d+', re.I), 'X / Twitter'),
+)
 FMT_ID_RE = re.compile(r'^[\w.-]+(?:\+[\w.-]+)?$')
+AUDIO_ID_RE = re.compile(r'^(?:lang:[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,4})?|[\w.-]+)$')
 RANGE_RE = re.compile(r'^bytes=(\d*)-(\d*)$')
 VTT_TIME_RE = re.compile(r'(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})')
+CHAPTER_LINE_RE = re.compile(r'^\s*[\[(]?(\d{1,2}:\d{2}(?::\d{2})?)[\])]?\s*(?:[-–—|:\.]+\s*)?(.+?)\s*$')
 CODEC_RE = re.compile(r'codecs="([^"]+)"')
-MEDIA = ('.mp4', '.mp3', '.m4a', '.mkv', '.webm', '.opus')
+MEDIA = ('.mp4', '.mp3', '.m4a', '.mkv', '.webm', '.opus', '.gif')
 NON_MEDIA_HOOK = ('.srt', '.vtt', '.json3', '.srv1', '.srv2', '.srv3', '.ttml', '.jpg', '.jpeg', '.png', '.webp', '.description', '.info.json')
 STD_RES = {144, 240, 360, 480, 720, 1080, 1440, 2160}
 SPONSOR_CATS = ['sponsor', 'selfpromo', 'interaction']
@@ -108,7 +115,7 @@ SEM = threading.BoundedSemaphore(MAX_JOBS)
 
 HARD = ('private video', 'confirm your age', 'age-restricted', 'members-only', 'join this channel',
         'not available in your country', 'blocked it', 'live event', 'premieres', 'video unavailable',
-        'removed by the uploader', 'sign in', 'not a bot', '429', 'too many requests')
+        'removed by the uploader', 'sign in', 'not a bot', '429', 'too many requests', 'login required')
 
 # ---- Middleware: Automatic Gzip Compression for JSON APIs ------------------------------
 @app.after_request
@@ -140,6 +147,16 @@ def parse(u):
     u = u or ''
     v, l = VID.search(u), LST.search(u)
     return (v.group(1) if v else None), (l.group(1) if l else None)
+
+def parse_social(u):
+    u = str(u or '').strip()
+    if not u.startswith(('http://', 'https://')):
+        return None
+    for key, pat, label in SOCIAL_PATTERNS:
+        if pat.search(u):
+            hid = f'{key}_{hashlib.md5(u.encode("utf-8")).hexdigest()[:12]}'
+            return {'key': key, 'label': label, 'url': u, 'id': hid}
+    return None
 
 def fmt_dur(s):
     s = max(0, int(s or 0))
@@ -200,10 +217,11 @@ def friendly(e):
     if 'not available in your country' in low or 'blocked it' in low: return "This video is blocked in the server's country."
     if 'live event' in low or 'premieres' in low: return 'This is a live stream or premiere that is not finished yet.'
     if 'video unavailable' in low or 'removed by the uploader' in low: return 'This video is unavailable or was removed.'
-    if '429' in m or 'too many requests' in low: return 'YouTube is rate limiting requests right now. Wait 30–60 seconds and retry.'
+    if '429' in m or 'too many requests' in low: return 'Rate limited right now. Wait 30–60 seconds and retry.'
+    if 'login required' in low or 'instagram' in low and 'login' in low: return 'This social post requires login or is private. Try a public Reel/video link.'
     if 'sign in' in low or 'not a bot' in low: return 'YouTube wants a sign-in check from this server. Add cookies.txt.'
-    if '403' in m: return 'YouTube refused the file (HTTP 403). Run: python -m pip install -U "yt-dlp[default]"'
-    if 'requested format is not available' in low: return 'No downloadable format was found for this video. Update yt-dlp and make sure Deno or Node is installed.'
+    if '403' in m: return 'Server refused the file (HTTP 403). Run: python -m pip install -U "yt-dlp[default]"'
+    if 'requested format is not available' in low: return 'No downloadable format was found for this video. Update yt-dlp and try again.'
     return m[:300]
 
 def http_get_bytes(url, timeout=5, extra_headers=None):
@@ -271,6 +289,25 @@ def base_opts(workdir, for_info=False):
         o['cookiefile'] = c
     elif os.environ.get('COOKIES_BROWSER'):
         o['cookiesfrombrowser'] = (os.environ['COOKIES_BROWSER'],)
+    return o
+
+def social_opts(for_info=False):
+    """Isolated options for Instagram / Facebook / X — never touches YouTube cookies or extractor_args."""
+    o = {
+        'quiet': not YT_DEBUG, 'no_warnings': not YT_DEBUG, 'verbose': YT_DEBUG,
+        'no_color': True, 'noplaylist': True, 'geo_bypass': True,
+        'cachedir': YDL_CACHE,
+        'nocheckcertificate': True,
+        'retries': 2 if for_info else 4,
+        'fragment_retries': 3 if for_info else 5,
+        'extractor_retries': 2,
+        'socket_timeout': 12 if for_info else 15,
+        'buffersize': 65536,
+        'http_headers': {'User-Agent': UA},
+        'source_address': '0.0.0.0',
+    }
+    if FFMPEG:
+        o['ffmpeg_location'] = FFMPEG
     return o
 
 # ---- Singleflight TTL Cache (Prevents duplicate concurrent fetches) --------------------
@@ -374,6 +411,94 @@ def res_of(f):
     w, h = f.get('width'), f.get('height')
     return min(w, h) if w and h else (h or 0)
 
+# ---- CHAPTER PARSER & MULTI-AUDIO TRACK EXTRACTOR (Zero Extra Latency) -----------------
+def parse_chapters_from_desc(desc, total_secs=0):
+    if not desc:
+        return []
+    found = []
+    for raw_line in str(desc).splitlines():
+        m = CHAPTER_LINE_RE.match(raw_line)
+        if not m:
+            continue
+        sec = parse_dur_str(m.group(1))
+        title = re.sub(r'\s+', ' ', m.group(2)).strip(' -–—|:')[:80]
+        if not title:
+            continue
+        if total_secs and sec >= total_secs:
+            continue
+        if found and sec <= found[-1]['start']:
+            continue
+        found.append({'start': sec, 'title': title})
+        if len(found) >= 60:
+            break
+    if len(found) < 2 or found[0]['start'] > 10:
+        return []
+    out = []
+    for idx, ch in enumerate(found):
+        nxt = found[idx + 1]['start'] if idx + 1 < len(found) else (total_secs or ch['start'] + 30)
+        out.append({'start': ch['start'], 'end': max(ch['start'] + 1, int(nxt)), 'title': ch['title']})
+    return out
+
+def normalize_chapters(raw_chapters, desc='', total_secs=0):
+    if isinstance(raw_chapters, list) and len(raw_chapters) >= 2:
+        out = []
+        for c in raw_chapters[:60]:
+            if not isinstance(c, dict):
+                continue
+            st = int(c.get('start_time') or 0)
+            en = int(c.get('end_time') or total_secs or (st + 30))
+            title = str(c.get('title') or '').strip()[:80]
+            if title and en > st:
+                out.append({'start': st, 'end': en, 'title': title})
+        if len(out) >= 2:
+            return out
+    return parse_chapters_from_desc(desc, total_secs)
+
+def extract_audio_tracks(fm, from_innertube=False):
+    """Detects multiple dubbed/language audio tracks without adding any extra network calls."""
+    tracks = {}
+    for f in fm:
+        if f.get('vcodec') not in (None, 'none') or f.get('acodec') in (None, 'none'):
+            continue
+        if f.get('protocol') in ('m3u8', 'm3u8_native'):
+            continue
+        lang = str(f.get('language') or '').strip()
+        disp = str(f.get('_audio_label') or '').strip()
+        if not lang and not disp:
+            continue
+        base_code = lang.split('.')[0].strip() if lang else ''
+        key = (base_code or disp).lower()
+        is_def = bool(f.get('_default_audio', False))
+        not_drc = 0 if (f.get('_is_drc') or 'drc' in str(f.get('format_id') or '').lower()) else 1
+        ac = str(f.get('acodec') or '').lower()
+        is_aac = 1 if (f.get('ext') == 'm4a' or ac.startswith('mp4a') or 'aac' in ac) else 0
+        abr = float(f.get('abr') or f.get('tbr') or 0)
+        score = (not_drc, is_aac, abr)
+
+        if from_innertube and base_code and re.fullmatch(r'[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,4})?', base_code):
+            tid = f'lang:{base_code}'
+        else:
+            tid = str(f.get('format_id') or '')
+        if not tid or not AUDIO_ID_RE.match(tid):
+            continue
+
+        prev = tracks.get(key)
+        if not prev or score > prev['score']:
+            label = disp or base_code.upper()
+            if is_def and 'original' not in label.lower() and 'default' not in label.lower():
+                label = f'{label} (Original)'
+            tracks[key] = {
+                'id': tid,
+                'lang': base_code,
+                'label': label,
+                'default': is_def,
+                'score': score,
+            }
+    if len(tracks) <= 1:
+        return []
+    ordered = sorted(tracks.values(), key=lambda t: (0 if t['default'] else 1, t['label'].lower()))
+    return [{'id': t['id'], 'lang': t['lang'], 'label': t['label'], 'default': t['default']} for t in ordered[:20]]
+
 # ---- EXACT STREAM PICKER & BYTE CALCULATOR ---------------------------------------------
 def stream_bytes(f, secs):
     if not f:
@@ -429,7 +554,7 @@ def pick_best_video(group, height):
         return (codec_rank, is_dash, has_exact, fps, vbr)
     return max(pool, key=score)
 
-# ---- PURE-PYTHON ANTI-429 SUBTITLE CONVERTERS & FFMPEG EMBEDDER ------------------------
+# ---- PURE-PYTHON ANTI-429 SUBTITLE CONVERTERS, FFMPEG EMBEDDER & GIF ENGINE ------------
 def ms_to_srt(ms):
     ms = max(0, int(ms))
     h, r = divmod(ms, 3600000)
@@ -552,7 +677,6 @@ def fetch_innertube_caption_url(vid, lang):
 def download_srt_bytes(vid, lang):
     last_err = None
 
-    # Layer 1: Cached subtitle track URLs from /api/info (zero extra extraction)
     with LOCK:
         tracks_hit = CACHE.get('subtracks:' + vid)
     if tracks_hit:
@@ -571,7 +695,6 @@ def download_srt_bytes(vid, lang):
             except Exception as ex:
                 last_err = ex
 
-    # Layer 2: Android InnerTube Player API (bypasses web timedtext 429 rate-limit)
     try:
         base_url = fetch_innertube_caption_url(vid, lang)
         if base_url:
@@ -587,7 +710,6 @@ def download_srt_bytes(vid, lang):
     except Exception as ex:
         last_err = ex
 
-    # Layer 3: yt-dlp fallback with android/ios clients
     try:
         with scratch() as d:
             o = {
@@ -649,6 +771,30 @@ def embed_srt_ffmpeg(video_path, srt_bytes, lang, jobdir):
             except OSError:
                 pass
     return False
+
+def convert_to_gif_ffmpeg(video_path, jobdir, max_sec=20):
+    ffmpeg_bin = FFMPEG or shutil.which('ffmpeg')
+    if not ffmpeg_bin:
+        raise RuntimeError('FFmpeg is required to create Animated GIFs.')
+    stem = os.path.splitext(os.path.basename(video_path))[0]
+    gif_path = os.path.join(jobdir, f'{stem}.gif')
+    vf = 'fps=12,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3'
+    cmd = [
+        ffmpeg_bin, '-y', '-loglevel', 'error',
+        '-i', video_path,
+        '-t', str(max(1, min(20, int(max_sec or 10)))),
+        '-vf', vf,
+        '-loop', '0',
+        gif_path,
+    ]
+    res = subprocess.run(cmd, timeout=120, capture_output=True)
+    if res.returncode != 0 or not os.path.isfile(gif_path) or os.path.getsize(gif_path) == 0:
+        raise RuntimeError('Could not convert clip to GIF. Try a shorter clip.')
+    try:
+        os.remove(video_path)
+    except OSError:
+        pass
+    return gif_path
 
 # ---- ULTRA-FAST DIRECT YOUTUBE SEARCH (~300ms) + AUTOCOMPLETE + yt-dlp FALLBACK -------
 def yt_text(obj):
@@ -926,8 +1072,9 @@ def get_subtitle(vid, lang):
         code = 429 if ('429' in str(e) or 'too many requests' in str(e).lower()) else 400
         return jsonify(status='error', message=friendly(e)), code
 
-# ---- 0.4s INSTANT EXACT MB ENGINE (InnerTube Direct + Strict Exact Verification) -------
-def build_summary_payload(vid, meta, fm, manual_subs, auto_subs, strict_only_exact=False, engine='fast'):
+# ---- 0.4s INSTANT EXACT MB ENGINE + ISOLATED SOCIAL METADATA ---------------------------
+def build_summary_payload(vid, meta, fm, manual_subs, auto_subs, strict_only_exact=False, engine='fast',
+                          chapters=None, audio_tracks=None, is_social=False, platform=''):
     secs = int(meta.get('seconds') or 0)
     af = pick_best_audio(fm)
     a_bytes, a_exact = stream_bytes(af, secs)
@@ -968,7 +1115,6 @@ def build_summary_payload(vid, meta, fm, manual_subs, auto_subs, strict_only_exa
         codec_lbl = 'H.264' if vc.startswith('avc1') else ('VP9' if vc.startswith(('vp9', 'vp09')) else ('AV1' if vc.startswith('av01') else ''))
         mb_val = round(tot_bytes / 1048576, 1) if tot_bytes else None
 
-        # In fast pass, hide rough guesses so frontend renders a loader on unverified chips
         if strict_only_exact and not exact:
             mb_val = None
 
@@ -980,6 +1126,18 @@ def build_summary_payload(vid, meta, fm, manual_subs, auto_subs, strict_only_exa
             'codec': codec_lbl,
         })
 
+    # Fallback option for social videos whose formats lack explicit resolution metadata
+    if is_social and not options:
+        best_any = max(fm, key=lambda x: (x.get('filesize') or x.get('tbr') or 0), default=None)
+        b_bytes, b_exact = stream_bytes(best_any, secs)
+        options.append({
+            'v': 720,
+            'mb': round(b_bytes / 1048576, 1) if b_bytes else None,
+            'exact': bool(b_exact and b_bytes),
+            'fmt_id': None,
+            'codec': 'MP4',
+        })
+
     audio_mb = round(a_bytes / 1048576, 1) if a_bytes else None
     if strict_only_exact and not a_exact:
         audio_mb = None
@@ -989,20 +1147,23 @@ def build_summary_payload(vid, meta, fm, manual_subs, auto_subs, strict_only_exa
         and (any(not o['exact'] for o in options) or (not a_exact))
     )
 
-    subs_list = sorted(manual_subs)[:20] + [l for l in ('en', 'hi') if l in auto_subs and l not in manual_subs]
+    subs_list = [] if is_social else (sorted(manual_subs)[:20] + [l for l in ('en', 'hi') if l in auto_subs and l not in manual_subs])
     print(f'INFO ({engine}) {vid}: heights = {[(o["v"], o["mb"], "exact" if o["exact"] else "wait") for o in options]}')
     return dict(
         status='success', quick=False, vid=vid, engine=engine, needs_exact=needs_exact,
+        isSocial=is_social, platform=platform,
         title=meta.get('title') or 'Untitled',
         channel=meta.get('channel') or '',
         views=meta.get('views'),
         date=meta.get('date') or '',
-        thumb=f'https://i.ytimg.com/vi/{vid}/hqdefault.jpg',
-        thumbnail=meta.get('thumbnail') or f'https://i.ytimg.com/vi/{vid}/maxresdefault.jpg',
-        seconds=secs, duration=fmt_dur(secs), options=options,
+        thumb=meta.get('thumb') or ('' if is_social else f'https://i.ytimg.com/vi/{vid}/hqdefault.jpg'),
+        thumbnail=meta.get('thumbnail') or ('' if is_social else f'https://i.ytimg.com/vi/{vid}/maxresdefault.jpg'),
+        seconds=secs, duration=fmt_dur(secs) if secs else '', options=options,
         audio_size=audio_mb,
         audio_exact=bool(a_exact and a_bytes),
         audio_id=a_id,
+        audio_tracks=audio_tracks or [],
+        chapters=chapters or [],
         subs=subs_list,
     )
 
@@ -1036,6 +1197,7 @@ def parse_innertube_formats(streaming_data):
         kbps = float(f.get('averageBitrate') or f.get('bitrate') or 0) / 1000.0
         at = f.get('audioTrack') or {}
         default_audio = (not at) or bool(at.get('audioIsDefault'))
+        at_id = str(at.get('id') or '').split('.')[0].strip()
 
         fm.append({
             'format_id': str(itag),
@@ -1052,13 +1214,15 @@ def parse_innertube_formats(streaming_data):
             'vbr': kbps if vcodec != 'none' and acodec == 'none' else None,
             'abr': kbps if vcodec == 'none' else None,
             'protocol': 'https',
+            'language': at_id,
+            '_audio_label': str(at.get('displayName') or '').strip(),
             '_default_audio': default_audio,
             '_is_drc': bool(f.get('isDrc')),
         })
     return fm
 
 def fast_video_summary(vid):
-    """Fetches exact streamingData & contentLength directly via YouTube InnerTube (~300-450ms)."""
+    """Fetches exact streamingData, multi-audio tracks & chapters via YouTube InnerTube (~300-450ms)."""
     for ua, client_ctx in INNERTUBE_PROFILES:
         try:
             payload = {'videoId': vid, 'context': {'client': client_ctx}}
@@ -1080,7 +1244,6 @@ def fast_video_summary(vid):
             if not fm:
                 continue
 
-            # Cache caption track URLs for instant Anti-429 SRT downloads
             cap_tracks = (((data.get('captions') or {}).get('playerCaptionsTracklistRenderer') or {}).get('captionTracks') or [])
             manual_subs, auto_subs, sub_tracks = set(), set(), {}
             for tr in cap_tracks:
@@ -1111,6 +1274,9 @@ def fast_video_summary(vid):
             vw_raw = vd.get('viewCount')
             vw = int(vw_raw) if vw_raw and str(vw_raw).isdigit() else None
 
+            chapters = parse_chapters_from_desc(vd.get('shortDescription') or '', secs)
+            audio_tracks = extract_audio_tracks(fm, from_innertube=True)
+
             meta = {
                 'title': vd.get('title') or 'Untitled',
                 'channel': vd.get('author') or '',
@@ -1122,6 +1288,7 @@ def fast_video_summary(vid):
             summary = build_summary_payload(
                 vid, meta, fm, manual_subs, auto_subs,
                 strict_only_exact=True, engine='fast',
+                chapters=chapters, audio_tracks=audio_tracks,
             )
             if summary['options']:
                 return summary
@@ -1147,15 +1314,46 @@ def ytdlp_video_summary(vid):
 
     manual = {k for k in (i.get('subtitles') or {}) if k != 'live_chat'}
     auto = set((i.get('automatic_captions') or {}).keys())
+    secs = int(i.get('duration') or 0)
+    chapters = normalize_chapters(i.get('chapters'), i.get('description') or '', secs)
+    audio_tracks = extract_audio_tracks(fm, from_innertube=False)
     meta = {
         'title': i.get('title', 'Untitled'),
         'channel': i.get('uploader'),
         'views': i.get('view_count'),
         'date': i.get('upload_date'),
-        'seconds': int(i.get('duration') or 0),
+        'seconds': secs,
         'thumbnail': i.get('thumbnail') or f'https://i.ytimg.com/vi/{vid}/maxresdefault.jpg',
     }
-    return build_summary_payload(vid, meta, fm, manual, auto, strict_only_exact=False, engine='yt-dlp')
+    return build_summary_payload(
+        vid, meta, fm, manual, auto,
+        strict_only_exact=False, engine='yt-dlp',
+        chapters=chapters, audio_tracks=audio_tracks,
+    )
+
+def social_summary(social):
+    """Isolated metadata extractor for Instagram Reels, Facebook & X/Twitter."""
+    with yt_dlp.YoutubeDL({**social_opts(for_info=True), 'skip_download': True}) as y:
+        i = y.extract_info(social['url'], download=False)
+    if i.get('_type') == 'playlist' and i.get('entries'):
+        i = next((e for e in i['entries'] if e), i)
+    fm = i.get('formats') or []
+    secs = int(i.get('duration') or 0)
+    thumb = i.get('thumbnail') or ''
+    meta = {
+        'title': i.get('title') or i.get('description') or f"{social['label']} Video",
+        'channel': i.get('uploader') or i.get('channel') or social['label'],
+        'views': i.get('view_count'),
+        'date': i.get('upload_date') or '',
+        'seconds': secs,
+        'thumb': thumb,
+        'thumbnail': thumb,
+    }
+    return build_summary_payload(
+        social['id'], meta, fm, set(), set(),
+        strict_only_exact=False, engine='social',
+        is_social=True, platform=social['label'],
+    )
 
 def video_summary(vid):
     fast = fast_video_summary(vid)
@@ -1165,16 +1363,26 @@ def video_summary(vid):
 
 @app.post('/api/info')
 def info():
-    vid, _ = parse((request.get_json(silent=True) or {}).get('url'))
-    if not vid: return jsonify(status='error', message='Invalid YouTube link.'), 400
-    try: return jsonify(cached('v:' + vid, lambda: video_summary(vid), ttl=900))
-    except Exception as e:
-        print('INFO ERROR:', clean(e))
-        return jsonify(status='error', message=friendly(e)), 400
+    url = (request.get_json(silent=True) or {}).get('url') or ''
+    vid, _ = parse(url)
+    if vid:
+        try: return jsonify(cached('v:' + vid, lambda: video_summary(vid), ttl=900))
+        except Exception as e:
+            print('INFO ERROR:', clean(e))
+            return jsonify(status='error', message=friendly(e)), 400
+
+    social = parse_social(url)
+    if social:
+        try: return jsonify(cached('soc:' + social['id'], lambda: social_summary(social), ttl=600))
+        except Exception as e:
+            print('SOCIAL INFO ERROR:', clean(e))
+            return jsonify(status='error', message=friendly(e)), 400
+
+    return jsonify(status='error', message='Paste a valid YouTube, Instagram, Facebook or X link.'), 400
 
 @app.post('/api/info/exact')
 def info_exact():
-    """Called only when a specific quality missed exact contentLength in the 0.4s fast pass."""
+    """Called only when a specific YouTube quality missed exact contentLength in the 0.4s fast pass."""
     vid, _ = parse((request.get_json(silent=True) or {}).get('url'))
     if not vid: return jsonify(status='error', message='Invalid YouTube link.'), 400
     try:
@@ -1220,12 +1428,14 @@ def playlist():
         print('PLAYLIST ERROR:', clean(e))
         return jsonify(status='error', message=friendly(e)), 400
 
-# ---- TURBO DOWNLOAD WORKER WITH SMOOTH LIVE PROGRESS & ANTI-429 SUB EMBED --------------
+# ---- TURBO DOWNLOAD WORKER WITH SMOOTH LIVE PROGRESS, MULTI-AUDIO & GIF ENGINE ---------
 def run_job(job, p):
     jobdir = os.path.join(TMP, job['id'])
+    is_social = bool(p.get('is_social'))
+    is_gif = (p['fmt'] == 'gif')
     state = {
         'n': 0, 'b': 0, 'best': 2.0,
-        'streams': 2 if p['fmt'] == 'mp4' else 1,
+        'streams': 1 if (is_gif or is_social or p['fmt'] != 'mp4') else 2,
         'basic': False,
         'done_files': set(),
     }
@@ -1268,7 +1478,13 @@ def run_job(job, p):
             req_fmts = info_d.get('requested_formats') or []
             turbo_tag = ' · Turbo' if p['turbo'] else ''
 
-            if p['fmt'] == 'mp4':
+            if is_gif:
+                state['streams'] = 1
+                stage = 'video'
+                status_txt = 'Downloading clip for GIF'
+                detail = f'Preparing animated GIF{turbo_tag}'
+                raw_pct = 3.0 + frac * 70.0
+            elif p['fmt'] == 'mp4':
                 is_dash_pair = (len(req_fmts) > 1) or ('+' in fid_str) or ('+' in str(p.get('fmt_id') or ''))
                 is_muxed = state['basic'] or (
                     not is_dash_pair
@@ -1338,7 +1554,7 @@ def run_job(job, p):
             state['n'] += 1
             state['b'] += int(h.get('total_bytes') or h.get('downloaded_bytes') or 0)
             if state['n'] >= state['streams']:
-                target = 91.0 if p['fmt'] == 'mp4' else 76.0
+                target = 78.0 if is_gif else (91.0 if p['fmt'] == 'mp4' else 76.0)
                 state['best'] = max(state['best'], target)
                 touch(force=True, stage='merge', percent=round(state['best'], 1),
                       status='Processing with FFmpeg', detail='Preparing file', speed='', speed_bps=0, eta='')
@@ -1373,8 +1589,16 @@ def run_job(job, p):
             touch(force=True, stage='merge', percent=round(state['best'], 1),
                   status='Finalizing file', detail='Almost ready', speed='', speed_bps=0, eta='')
 
+    def audio_selector(aid):
+        if not aid:
+            return None
+        if aid.startswith('lang:'):
+            code = aid[5:]
+            return f'bestaudio[language^={code}][ext=m4a]/bestaudio[language^={code}]'
+        return aid
+
     def build(extras, basic, use_lock=True):
-        o = base_opts(jobdir, for_info=False)
+        o = social_opts(for_info=False) if is_social else base_opts(jobdir, for_info=False)
         frags = (6 if IS_RENDER else 12) if p['turbo'] else (4 if IS_RENDER else 6)
         o.update(
             outtmpl=f'{jobdir}/%(title).80s.%(ext)s',
@@ -1384,31 +1608,42 @@ def run_job(job, p):
             postprocessor_hooks=[pp_hook],
             concurrent_fragment_downloads=frags,
         )
-        if p['turbo'] and not p['clip']:
+        if p['turbo'] and not p['clip'] and not is_social:
             o['http_chunk_size'] = 4194304
         if IS_RENDER: o['postprocessor_args'] = {'ffmpeg': ['-threads', '2']}
         if MAX_MB: o['max_filesize'] = MAX_MB * 1048576
         pps = []
-        if p['fmt'] == 'mp4':
+
+        if is_gif:
+            o['format'] = 'bv*[height<=720]/b[height<=720]/b'
+        elif p['fmt'] == 'mp4':
             if basic:
                 o['format'] = 'b'
             else:
-                codec = 'vcodec:h264' if p['q'] <= 1080 else 'vcodec:vp9'
-                locked = p.get('fmt_id') if use_lock else None
-                o.update(
-                    format=f'{locked}/bv*+ba/b' if locked else 'bv*+ba/b',
-                    format_sort=[f"res:{p['q']}", codec, 'acodec:aac'],
-                )
+                codec = 'vcodec:h264' if (p['q'] <= 1080 or p.get('preset') == 'status') else 'vcodec:vp9'
+                custom_a = audio_selector(p.get('user_audio_id')) if (use_lock and not is_social) else None
+                locked = p.get('fmt_id') if (use_lock and not custom_a) else None
+                if custom_a:
+                    o.update(
+                        format=f"bv*[height<={p['q']}]+({custom_a})/bv*+({custom_a})/bv*+ba/b",
+                        format_sort=[f"res:{p['q']}", codec, 'acodec:aac'],
+                    )
+                else:
+                    o.update(
+                        format=f'{locked}/bv*+ba/b' if locked else 'bv*+ba/b',
+                        format_sort=[f"res:{p['q']}", codec, 'acodec:aac'],
+                    )
             o['merge_output_format'] = 'mp4'
         else:
-            locked_a = p.get('audio_id') if use_lock else None
-            o['format'] = f'{locked_a}/bestaudio[ext=m4a]/bestaudio/best' if locked_a else 'bestaudio[ext=m4a]/bestaudio/best'
+            custom_a = audio_selector(p.get('user_audio_id') or p.get('audio_id')) if (use_lock and not is_social) else None
+            o['format'] = f'{custom_a}/bestaudio[ext=m4a]/bestaudio/best' if custom_a else 'bestaudio[ext=m4a]/bestaudio/best'
             pps.append({'key': 'FFmpegExtractAudio', 'preferredcodec': p['fmt'], 'preferredquality': p['abr']})
             if extras and p['cover']:
                 o['writethumbnail'] = True
                 pps = ([{'key': 'FFmpegThumbnailsConvertor', 'format': 'jpg', 'when': 'before_dl'}] + pps +
                        [{'key': 'FFmpegMetadata', 'add_metadata': True}, {'key': 'EmbedThumbnail'}])
-        if extras and p['sponsorblock'] and not p['clip']:
+
+        if extras and p['sponsorblock'] and not p['clip'] and not is_social and not is_gif:
             pps.append({'key': 'SponsorBlock', 'categories': SPONSOR_CATS, 'when': 'after_filter'})
             pps.append({'key': 'ModifyChapters', 'remove_sponsor_segments': SPONSOR_CATS})
         o['postprocessors'] = pps
@@ -1419,26 +1654,27 @@ def run_job(job, p):
     def run(extras, basic, use_lock=True):
         state.update(
             n=0, b=0, best=2.0,
-            streams=1 if (basic or p['fmt'] != 'mp4') else 2,
+            streams=1 if (basic or is_gif or is_social or p['fmt'] != 'mp4') else 2,
             basic=basic,
             done_files=set(),
         )
         with yt_dlp.YoutubeDL(build(extras, basic, use_lock)) as y:
-            y.download([f"https://www.youtube.com/watch?v={p['vid']}"])
+            y.download([p['target_url']])
 
     plan = [(True, False, True)]
     if p['cover'] or p['sponsorblock']:
         plan.append((False, False, True))
-    if p.get('fmt_id') or p.get('audio_id'):
+    if p.get('fmt_id') or p.get('audio_id') or p.get('user_audio_id'):
         plan.append((False, False, False))
-    if p['fmt'] == 'mp4':
+    if p['fmt'] in ('mp4', 'gif'):
         plan.append((False, True, False))
 
     with SEM:
         notify_queued()
         if job['cancel']:
             return touch(force=True, state='cancelled', stage='cancelled', status='Cancelled', detail='', speed='', speed_bps=0)
-        touch(force=True, state='running', stage='connect', percent=2.0, status='Connecting to YouTube', detail='Turbo engine' if p['turbo'] else 'Fetching streams')
+        src_name = p.get('platform') or 'YouTube'
+        touch(force=True, state='running', stage='connect', percent=2.0, status=f'Connecting to {src_name}', detail='Turbo engine' if p['turbo'] else 'Fetching streams')
         try:
             os.makedirs(jobdir, exist_ok=True)
             err = first = None
@@ -1464,7 +1700,14 @@ def run_job(job, p):
             f = max(files, key=lambda n: os.path.getsize(os.path.join(jobdir, n)))
             path = os.path.join(jobdir, f)
 
-            if p['fmt'] == 'mp4' and p['sub'] and not job['cancel']:
+            if is_gif and not job['cancel']:
+                touch(force=True, stage='merge', percent=max(state['best'], 86.0),
+                      status='Creating Animated GIF', detail='Optimizing palette (12 fps)', speed='', speed_bps=0, eta='')
+                clip_dur = (p['clip'][1] - p['clip'][0]) if p['clip'] else 10
+                path = convert_to_gif_ffmpeg(path, jobdir, max_sec=min(20, max(1, clip_dur)))
+                f = os.path.basename(path)
+
+            if not is_social and p['fmt'] == 'mp4' and p['sub'] and not job['cancel']:
                 touch(force=True, stage='merge', percent=max(state['best'], 97.0),
                       status='Embedding subtitles', detail=f"Track: {p['sub']}", speed='', speed_bps=0, eta='')
                 embedded = False
@@ -1491,8 +1734,12 @@ def run_job(job, p):
 @app.post('/api/download')
 def download():
     d = request.get_json(silent=True) or {}
-    vid, _ = parse(d.get('url'))
-    if not vid: return jsonify(status='error', message='Invalid YouTube link.'), 400
+    raw_url = str(d.get('url') or '').strip()
+    vid, _ = parse(raw_url)
+    social = None if vid else parse_social(raw_url)
+    if not vid and not social:
+        return jsonify(status='error', message='Paste a valid YouTube, Instagram, Facebook or X link.'), 400
+
     ip = client_ip()
     with LOCK:
         live = [j for j in JOBS.values() if j['state'] in ('queued', 'running')]
@@ -1501,19 +1748,31 @@ def download():
     if shutil.disk_usage(TMP).free / 1048576 < MIN_FREE_MB:
         return jsonify(status='error', message='Server storage is almost full. Please try again shortly.'), 503
 
-    fmt = d.get('format') if d.get('format') in ('mp4', 'mp3', 'm4a') else 'mp4'
+    fmt = d.get('format') if d.get('format') in ('mp4', 'mp3', 'm4a', 'gif') else 'mp4'
+    preset = d.get('preset') if d.get('preset') in ('ringtone', 'status', 'gif') else ''
     q = str(d.get('quality', '1080'))
     s, e = d.get('start'), d.get('end')
+    clip_range = (s, e) if isinstance(s, (int, float)) and isinstance(e, (int, float)) and e > s >= 0 else None
+    if fmt == 'gif':
+        if clip_range and (clip_range[1] - clip_range[0]) > 20:
+            clip_range = (clip_range[0], clip_range[0] + 20)
+        elif not clip_range:
+            clip_range = (0, 10)
+
     req_fid = str(d.get('fmt_id') or '').strip()
     if not FMT_ID_RE.match(req_fid):
         req_fid = ''
+    user_aid = str(d.get('audio_id') or '').strip()
+    if not AUDIO_ID_RE.match(user_aid):
+        user_aid = ''
 
     est = None
     locked_fmt_id = req_fid or None
     locked_audio_id = None
+    cache_key = ('v:' + vid) if vid else ('soc:' + social['id'])
     with LOCK:
-        hit = CACHE.get('v:' + vid)
-    if hit:
+        hit = CACHE.get(cache_key)
+    if hit and fmt != 'gif':
         sm = hit[1]
         if fmt == 'mp4':
             opt = next((o for o in sm['options'] if o['v'] == min(int(q) if q.isdigit() else 1080, MAX_HEIGHT)), None)
@@ -1529,16 +1788,23 @@ def download():
             locked_audio_id = sm.get('audio_id')
 
     p = dict(
-        vid=vid, fmt=fmt, q=min(int(q) if q.isdigit() else 1080, MAX_HEIGHT),
+        vid=vid,
+        is_social=bool(social),
+        platform=social['label'] if social else 'YouTube',
+        target_url=social['url'] if social else f'https://www.youtube.com/watch?v={vid}',
+        fmt=fmt,
+        preset=preset,
+        q=min(int(q) if q.isdigit() else 1080, MAX_HEIGHT),
         abr=str(d.get('abr')) if str(d.get('abr')) in ('128', '192', '320') else '192',
-        sub=re.sub(r'[^\w-]', '', str(d.get('sub') or ''))[:12] if fmt == 'mp4' else '',
-        cover=fmt != 'mp4' and bool(d.get('cover', True)),
+        sub=re.sub(r'[^\w-]', '', str(d.get('sub') or ''))[:12] if (fmt == 'mp4' and not social) else '',
+        cover=fmt in ('mp3', 'm4a') and bool(d.get('cover', True)),
         turbo=bool(d.get('turbo', True)),
-        sponsorblock=bool(d.get('sponsorblock', False)),
+        sponsorblock=bool(d.get('sponsorblock', False)) and not social and fmt != 'gif',
         fmt_id=locked_fmt_id,
         audio_id=locked_audio_id,
+        user_audio_id=user_aid or None,
         limit=int(float(d['limit']) * 1048576) if str(d.get('limit')) in ('1', '2', '5', '10') else 0,
-        clip=(s, e) if isinstance(s, (int, float)) and isinstance(e, (int, float)) and e > s >= 0 else None,
+        clip=clip_range,
     )
 
     jid = uuid.uuid4().hex[:16]
@@ -1694,7 +1960,8 @@ def health():
         job_count = len(JOBS)
         cache_count = len(CACHE)
     return jsonify(
-        ok=True, sse=True, turbo=True, search=True, fast_search=True, fast_info=True, suggest=True, range_support=True,
+        ok=True, sse=True, turbo=True, search=True, fast_search=True, fast_info=True, suggest=True,
+        range_support=True, social=True, chapters=True, multi_audio=True, gif=True,
         yt_dlp=yt_dlp.version.__version__, render=IS_RENDER,
         ffmpeg=bool(shutil.which('ffmpeg') or FFMPEG), node=bool(shutil.which('node')), deno=bool(shutil.which('deno')),
         ejs=importlib.util.find_spec('yt_dlp_ejs') is not None, clients=YT_CLIENTS or 'default',
@@ -1739,10 +2006,13 @@ def index():
 def static_proxy(path):
     if path.startswith('api/'):
         abort(404)
-    return send_from_directory(app.static_folder, path)
+    resp = send_from_directory(app.static_folder, path)
+    if path == 'sw.js':
+        resp.headers['Cache-Control'] = 'no-cache'
+    return resp
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
-    print(f'\n🚀 Vidgo Backend v3.4 running on http://localhost:{port}')
-    print(f'   Mode: {"Render" if IS_RENDER else "Localhost"} | Max Quality: {MAX_HEIGHT}p | FFmpeg: {bool(shutil.which("ffmpeg") or FFMPEG)} | Instant Exact MB Engine: ON\n')
+    print(f'\n🚀 Vidgo Backend v3.5 running on http://localhost:{port}')
+    print(f'   Mode: {"Render" if IS_RENDER else "Localhost"} | Max Quality: {MAX_HEIGHT}p | FFmpeg: {bool(shutil.which("ffmpeg") or FFMPEG)} | Social + Multi-Audio + Chapters + GIF: ON\n')
     app.run(host='0.0.0.0', port=port, threaded=True)

@@ -17,7 +17,32 @@ const DEFAULT_RES = [2160, 1440, 1080, 720, 480, 360, 240, 144];
 const TAG = { 2160: '4K', 1440: '2K', 1080: 'Full HD', 720: 'HD' };
 const VID = /(?:v=|youtu\.be\/|shorts\/|live\/|embed\/)([\w-]{11})/;
 const LST = /[?&]list=((?:PL|UU|OL|FL|LL|WL|VL)[\w-]{8,62})/;
-const parse = (u) => ({ vid: u.match(VID)?.[1], list: u.match(LST)?.[1] });
+
+const SOCIAL_PLATFORMS = [
+  ['instagram', /https?:\/\/(?:www\.|m\.)?instagram\.com\/(?:reel|reels|p|tv|stories)\/[\w.-]+/i, 'Instagram'],
+  ['facebook', /https?:\/\/(?:www\.|m\.|web\.)?(?:facebook\.com|fb\.watch)\/\S+/i, 'Facebook'],
+  ['twitter', /https?:\/\/(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/\S+\/status\/\d+/i, 'X / Twitter'],
+];
+
+const quickHash = (s) => {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h) ^ s.charCodeAt(i);
+  return (h >>> 0).toString(36);
+};
+
+const parseSocial = (u) => {
+  for (const [key, re, label] of SOCIAL_PLATFORMS) {
+    if (re.test(u)) return { key, label, id: `${key}_${quickHash(u)}` };
+  }
+  return null;
+};
+
+const parse = (u) => {
+  const vid = u.match(VID)?.[1];
+  const list = u.match(LST)?.[1];
+  if (vid || list) return { vid, list, social: null };
+  return { vid: null, list: null, social: parseSocial(u) };
+};
 
 const IDLE_PROG = Object.freeze({
   seq: 0, percent: 0, status: '', detail: '', stage: '', speed: '', speed_bps: 0, eta: '',
@@ -46,6 +71,16 @@ const fmtPeak = (bps) => {
 };
 
 const fmtMb = (mb, exact) => (mb == null ? null : `${exact ? '' : '~'}${mb} MB`);
+
+const fmtSec = (sec) => {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+    : `${m}:${String(r).padStart(2, '0')}`;
+};
 
 const saveBlobFile = (blob, filename) => {
   const url = URL.createObjectURL(blob);
@@ -108,7 +143,7 @@ const SAVED = load('vidgo_prefs', {});
 const cancelErr = () => Object.assign(new Error('cancelled'), { cancelled: true });
 const toSec = (s) => {
   if (!s) return null;
-  const p = s.trim().split(':').map(Number);
+  const p = String(s).trim().split(':').map(Number);
   return p.some(isNaN) || p.length > 3 ? null : p.reduce((a, b) => a * 60 + b, 0);
 };
 const niceDate = (s) => s ? new Date(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6)).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
@@ -149,6 +184,12 @@ const IC = {
   link: 'M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71',
   list: 'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
   expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
+  globe: 'M12 2a10 10 0 100 20 10 10 0 000-20zm-9.5 10h19M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z',
+  volume: 'M11 5L6 9H2v6h4l5 4V5zm4.54 3.46a5 5 0 010 7.07m2.83-9.9a9 9 0 010 12.73',
+  bookmark: 'M6 3h12a1 1 0 011 1v17l-7-4-7 4V4a1 1 0 011-1z',
+  music: 'M9 18V5l12-2v13M9 18a3 3 0 11-6 0 3 3 0 016 0zm12-2a3 3 0 11-6 0 3 3 0 016 0z',
+  film: 'M4 5h16a1 1 0 011 1v12a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1zm4 0v14m8-14v14M3 9h5m8 0h5M3 15h5m8 0h5',
+  smartphone: 'M7 2h10a2 2 0 012 2v16a2 2 0 01-2 2H7a2 2 0 01-2-2V4a2 2 0 012-2zm5 16h.01',
 };
 
 const Sparkline = memo(function Sparkline({ data }) {
@@ -281,9 +322,11 @@ export default function App() {
   const [sponsorblock, setSponsorblock] = useState(SAVED.sponsorblock ?? false);
   const [fetchList, setFetchList] = useState(false);
   const [sub, setSub] = useState('');
+  const [audioLang, setAudioLang] = useState('');
   const [subBusy, setSubBusy] = useState(false);
   const [thumbBusy, setThumbBusy] = useState(false);
   const [clip, setClip] = useState(false);
+  const [preset, setPreset] = useState('');
   const [start, setStart] = useState('');
   const [end, setEnd] = useState('');
   const [quickInfo, setQuickInfo] = useState(null);
@@ -300,7 +343,7 @@ export default function App() {
   const [phase, setPhase] = useState('idle');
   const [msg, setMsg] = useState(null);
   const [history, setHistory] = useState(() => load('vidgo_history', []));
-  const [theme, setTheme] = useState(() => load('vidgo_theme', window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+  const [theme, setTheme] = useState(() => load('vidgo_theme', 'light'));
 
   // Lazy Modal & YouTube Search States
   const [settingsTab, setSettingsTab] = useState(null);
@@ -325,6 +368,23 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('vidgo_prefs', JSON.stringify({ format, abr, limit, cover, notify, turbo, sponsorblock }));
   }, [format, abr, limit, cover, notify, turbo, sponsorblock]);
+
+  // PWA Service Worker + Direct "Share to Vidgo" Link Receiver
+  useEffect(() => {
+    if ('serviceWorker' in navigator && !import.meta.env.DEV) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const raw = [sp.get('url'), sp.get('text'), sp.get('title')].filter(Boolean).join(' ').trim();
+      if (raw) {
+        const matchUrl = raw.match(/https?:\/\/\S+/i)?.[0] || raw;
+        setText(matchUrl);
+        setSearchDismissed(false);
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+    } catch { /* ignore */ }
+  }, []);
 
   // Press '/' anywhere on desktop to jump straight to the smart search/link box
   useEffect(() => {
@@ -370,43 +430,48 @@ export default function App() {
     return () => { dead = true; };
   }, []);
 
-  // Smart Input Detection: separates YouTube URLs from song/movie search queries
-  const ytLinks = useMemo(() => {
+  // Smart Input Detection: separates YouTube & Social URLs from search queries
+  const mediaLinks = useMemo(() => {
     const tokens = text.split(/\s+/).filter(Boolean);
     return tokens.filter((u) => {
       const p = parse(u);
-      return Boolean(p.vid || p.list);
+      return Boolean(p.vid || p.list || p.social);
     });
   }, [text]);
 
-  const multi = ytLinks.length > 1;
-  const single = ytLinks.length === 1 ? ytLinks[0] : '';
+  const multi = mediaLinks.length > 1;
+  const single = mediaLinks.length === 1 ? mediaLinks[0] : '';
+  const singleParsed = useMemo(() => (single ? parse(single) : { vid: null, list: null, social: null }), [single]);
+  const isSocial = Boolean(singleParsed.social);
+
   const isSearchText = useMemo(() => {
     const t = text.trim();
-    return t.length >= 2 && ytLinks.length === 0 && !/^https?:\/\//i.test(t) && !t.includes('\n');
-  }, [text, ytLinks]);
+    return t.length >= 2 && mediaLinks.length === 0 && !/^https?:\/\//i.test(t) && !t.includes('\n');
+  }, [text, mediaLinks]);
 
   const showInlineSearch = isSearchText && !searchDismissed && !ytFull && !busy;
   const maxH = server.max_height || 2160;
 
   // Dynamic Smart Mode indicator for the input bar
   const inputMode = useMemo(() => {
-    if (multi) return { key: 'multi', icon: IC.list, label: `${ytLinks.length} links` };
+    if (multi) return { key: 'multi', icon: IC.list, label: `${mediaLinks.length} links` };
     if (single) {
-      const { vid, list } = parse(single);
+      const { vid, list, social } = singleParsed;
+      if (social) return { key: 'social', icon: IC.globe, label: social.label };
       if (list && (fetchList || !vid)) return { key: 'playlist', icon: IC.list, label: 'Playlist' };
-      return { key: 'link', icon: IC.link, label: 'Video link' };
+      return { key: 'link', icon: IC.link, label: 'YouTube' };
     }
     if (isSearchText) return { key: 'search', icon: IC.search, label: 'YouTube Search' };
     return { key: 'idle', icon: IC.search, label: '' };
-  }, [multi, ytLinks.length, single, fetchList, isSearchText]);
+  }, [multi, mediaLinks.length, single, singleParsed, fetchList, isSearchText]);
 
-  // 2-Stage Ultra-Fast Exact Fetch (0ms preview -> ~0.4s InnerTube exact MB -> background verify only if needed)
+  // 2-Stage Ultra-Fast Exact Fetch for YouTube + Isolated Social Route for IG/FB/X
   useEffect(() => {
-    setInfo(null); setPl(null); setSub(''); setScope('video'); setRows({}); setFailed([]); setPending([]);
+    setInfo(null); setPl(null); setSub(''); setAudioLang(''); setPreset('');
+    setScope('video'); setRows({}); setFailed([]); setPending([]);
     setExactBusy(false);
-    const { vid, list } = parse(single);
-    if (!vid && !list) {
+    const { vid, list, social } = parse(single);
+    if (!vid && !list && !social) {
       setQuickInfo(null);
       setInfoBusy(false);
       setPhase((p) => (p === 'fetching' ? 'idle' : p));
@@ -417,23 +482,31 @@ export default function App() {
     let gotInfo = false;
     let exactStarted = false;
     const ac = new AbortController();
-    const doList = list && (fetchList || !vid);
-    const doVid = vid && (!fetchList || !list);
+    const doList = !social && list && (fetchList || !vid);
+    const doVid = Boolean(social || (vid && (!fetchList || !list)));
 
     setMsg(null);
-    const fromSearch = pickedSearchRef.current && pickedSearchRef.current.id === vid ? pickedSearchRef.current : null;
+    const fromSearch = !social && pickedSearchRef.current && pickedSearchRef.current.id === vid ? pickedSearchRef.current : null;
     pickedSearchRef.current = null;
 
     if (doVid) {
-      setQuickInfo({
-        vid, quick: true,
-        title: fromSearch?.title || 'Fetching details...',
-        channel: fromSearch?.channel || '',
-        duration: fromSearch?.duration || '',
-        views: fromSearch?.views || null,
-        thumb: fromSearch?.thumb || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
-        thumbnail: `https://i.ytimg.com/vi/${vid}/maxresdefault.jpg`,
-      });
+      if (social) {
+        setQuickInfo({
+          vid: social.id, quick: true, isSocial: true, platform: social.label,
+          title: `Fetching ${social.label} video...`,
+          channel: social.label, duration: '', views: null, thumb: '',
+        });
+      } else {
+        setQuickInfo({
+          vid, quick: true,
+          title: fromSearch?.title || 'Fetching details...',
+          channel: fromSearch?.channel || '',
+          duration: fromSearch?.duration || '',
+          views: fromSearch?.views || null,
+          thumb: fromSearch?.thumb || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+          thumbnail: `https://i.ytimg.com/vi/${vid}/maxresdefault.jpg`,
+        });
+      }
       setInfoBusy(true);
     } else {
       setQuickInfo(null);
@@ -442,7 +515,7 @@ export default function App() {
     if (doList) setPhase('fetching');
 
     const triggerExactVerify = () => {
-      if (dead || exactStarted) return;
+      if (dead || exactStarted || social) return;
       exactStarted = true;
       setExactBusy(true);
       axios.post(`${API}/api/info/exact`, { url: single }, { signal: ac.signal })
@@ -470,23 +543,24 @@ export default function App() {
       const vs = (data.options || []).map((o) => o.v);
       const ok = vs.filter((v) => v <= 1080);
       if (vs.length) setQuality(String(ok.length ? Math.max(...ok) : Math.min(...vs)));
+      if (data.audio_tracks?.length) {
+        const defTrack = data.audio_tracks.find((t) => t.default) || data.audio_tracks[0];
+        setAudioLang(defTrack.id || '');
+      }
       setScope('video');
-      if (data.needs_exact) triggerExactVerify();
+      if (data.needs_exact && !social) triggerExactVerify();
     };
 
     const t = setTimeout(async () => {
       const tasks = [];
 
       if (doVid) {
-        if (!fromSearch) {
+        if (!fromSearch && !social) {
           axios.post(`${API}/api/quick`, { url: single }, { signal: ac.signal, timeout: 8000 })
             .then(({ data }) => {
               if (dead || gotInfo) return;
-              if (!data.quick && data.options) {
-                applyVideoInfo(data);
-              } else {
-                setQuickInfo(data);
-              }
+              if (!data.quick && data.options) applyVideoInfo(data);
+              else setQuickInfo(data);
             })
             .catch(() => { /* silent */ });
         }
@@ -524,6 +598,9 @@ export default function App() {
 
   const preview = info || quickInfo;
   const loadingSize = Boolean(single && (infoBusy || exactBusy));
+  const totalSec = Number(info?.seconds || 0);
+  const audioTracks = !multi && scope === 'video' && info?.audio_tracks?.length > 1 ? info.audio_tracks : [];
+  const chapters = !multi && scope === 'video' && info?.chapters?.length ? info.chapters : [];
 
   const opts = useMemo(() => {
     const one = single && info;
@@ -570,9 +647,15 @@ export default function App() {
   const queueItems = useMemo(() => {
     if (multi) {
       const m = new Map();
-      ytLinks.forEach((u) => {
-        const { vid } = parse(u);
-        if (vid && !m.has(vid)) m.set(vid, { id: vid, url: u, title: u, thumb: `https://i.ytimg.com/vi/${vid}/default.jpg` });
+      mediaLinks.forEach((u) => {
+        const p = parse(u);
+        const id = p.vid || p.social?.id;
+        if (id && !m.has(id)) {
+          m.set(id, {
+            id, url: u, title: p.social ? `${p.social.label} video` : u,
+            thumb: p.vid ? `https://i.ytimg.com/vi/${p.vid}/default.jpg` : '',
+          });
+        }
       });
       return [...m.values()];
     }
@@ -580,9 +663,9 @@ export default function App() {
       return pl.entries.filter((e) => picked.has(e.id))
         .map((e) => ({ id: e.id, url: `https://www.youtube.com/watch?v=${e.id}`, title: e.title, thumb: e.thumb }));
     }
-    const { vid } = parse(single);
-    return vid ? [{ id: vid, url: single, title: preview?.title || single, thumb: preview?.thumb }] : [];
-  }, [multi, ytLinks, scope, pl, picked, single, preview]);
+    const id = singleParsed.vid || singleParsed.social?.id;
+    return id ? [{ id, url: single, title: preview?.title || single, thumb: preview?.thumb || '' }] : [];
+  }, [multi, mediaLinks, scope, pl, picked, single, singleParsed, preview]);
 
   const toggle = useCallback((id) => {
     setPicked((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n; });
@@ -631,6 +714,61 @@ export default function App() {
     }
   }, [isSearchText, showInlineSearch, text, openFullSearch]);
 
+  // Visual Clip Slider + 1-Click Smart Presets
+  const clipStartSec = useMemo(() => {
+    const v = toSec(start);
+    return v == null ? 0 : Math.min(Math.max(0, v), Math.max(0, totalSec - 1));
+  }, [start, totalSec]);
+
+  const clipEndSec = useMemo(() => {
+    const v = toSec(end);
+    const fallback = totalSec > 0 ? Math.min(totalSec, Math.max(clipStartSec + 30, 1)) : 30;
+    if (v == null) return fallback;
+    return totalSec > 0 ? Math.min(Math.max(clipStartSec + 1, v), totalSec) : Math.max(clipStartSec + 1, v);
+  }, [end, totalSec, clipStartSec]);
+
+  const toggleClip = (checked) => {
+    setClip(checked);
+    if (!checked) {
+      setPreset('');
+      return;
+    }
+    if (!start && !end) {
+      setStart('0:00');
+      setEnd(fmtSec(totalSec > 0 ? Math.min(30, totalSec) : 30));
+    }
+  };
+
+  const applyPreset = (kind) => {
+    if (preset === kind) {
+      setPreset('');
+      return;
+    }
+    setClip(true);
+    setPreset(kind);
+    const s = toSec(start) ?? 0;
+    const dur = kind === 'gif' ? 10 : 30;
+    const e = totalSec > 0 ? Math.min(totalSec, s + dur) : s + dur;
+    setStart(fmtSec(s));
+    setEnd(fmtSec(Math.max(s + 1, e)));
+    if (kind === 'ringtone') {
+      setFormat('mp3');
+      setAbr('320');
+    } else if (kind === 'status') {
+      setFormat('mp4');
+      const vs = (info?.options || []).map((o) => o.v).filter((v) => v <= 720);
+      if (vs.length) setQuality(String(Math.max(...vs)));
+    }
+  };
+
+  const pickChapter = (ch) => {
+    setClip(true);
+    setPreset('');
+    setStart(fmtSec(ch.start));
+    const endT = ch.end || totalSec || (ch.start + 30);
+    setEnd(fmtSec(Math.max(ch.start + 1, endT)));
+  };
+
   // Safe Async Subtitle (.SRT) Download — never leaves Vidgo on error
   const downloadSrt = async () => {
     if (!info?.vid || !sub || subBusy) return;
@@ -654,9 +792,9 @@ export default function App() {
     }
   };
 
-  // Safe Async HD Thumbnail Download — stays inside Vidgo cleanly
+  // Safe Async HD Thumbnail Download
   const downloadThumb = async () => {
-    if (!preview?.vid || thumbBusy) return;
+    if (!preview?.vid || preview.isSocial || thumbBusy) return;
     setThumbBusy(true);
     setMsg(null);
     try {
@@ -690,12 +828,13 @@ export default function App() {
     if (on && 'Notification' in window && Notification.permission === 'default') await Notification.requestPermission();
   };
 
-  const remember = (it, res) => {
+  const remember = (it, res, extra) => {
     done.current.add(it.id);
     localStorage.setItem('vidgo_done', JSON.stringify([...done.current].slice(-500)));
+    const usedFmt = extra?.formatOverride || format;
     setHistory((h) => [{
       id: Date.now() + Math.random(), url: it.url, title: it.title, thumb: it.thumb, size: res.size,
-      type: format === 'mp4' ? `${quality}p video` : format === 'mp3' ? `MP3 ${abr}k` : 'M4A',
+      type: usedFmt === 'gif' ? 'Animated GIF' : usedFmt === 'mp4' ? `${quality}p video` : usedFmt === 'mp3' ? `MP3 ${abr}k` : 'M4A',
     }, ...h].slice(0, 16));
   };
 
@@ -828,11 +967,16 @@ export default function App() {
     const ac = new AbortController();
     cur.current = { ac, es: null, jid: null };
     const { signal } = ac;
-    const lockedId = !multi && scope === 'video' && format === 'mp4' ? curOpt?.fmt_id : undefined;
+    const usedFmt = extra.formatOverride || format;
+    const lockedId = !multi && scope === 'video' && usedFmt === 'mp4' && !audioLang ? curOpt?.fmt_id : undefined;
     const body = {
-      url: item.url, format, quality, abr, limit, cover, turbo, sponsorblock,
+      url: item.url, format: usedFmt, quality, abr, limit, cover, turbo, sponsorblock,
       fmt_id: lockedId,
-      sub: format === 'mp4' ? sub : '', ...extra,
+      audio_id: !multi && scope === 'video' && audioLang ? audioLang : undefined,
+      sub: usedFmt === 'mp4' ? sub : '',
+      start: extra.start,
+      end: extra.end,
+      preset: extra.preset,
     };
     const { data } = await axios.post(`${API}/api/download`, body, { signal });
     const jid = data.job;
@@ -873,7 +1017,7 @@ export default function App() {
       if (res) {
         ok++;
         if (res.note) note = res.note;
-        remember(it, res);
+        remember(it, res, extra);
         if (!res.saved) {
           unsaved++;
           setPending((p) => [...p, { jid: res.jid, name: res.name, size: res.size }]);
@@ -890,9 +1034,9 @@ export default function App() {
       setRows((r) => Object.fromEntries(Object.entries(r).filter(([, v]) => v.s !== 'run' && v.s !== 'wait')));
       setMsg({ type: 'info', text: ok ? `Stopped. ${ok} saved before you cancelled.` : 'Download cancelled.' });
     } else if (!bad.length && !unsaved) {
-      setMsg({ type: 'ok', text: `${ok > 1 ? `${ok} videos` : 'Your file'} saved to Chrome downloads (Ctrl+J).${note ? ` ${note}` : ''}` });
+      setMsg({ type: 'ok', text: `${ok > 1 ? `${ok} videos` : 'Your file'} saved to downloads.${note ? ` ${note}` : ''}` });
     } else if (unsaved) {
-      setMsg({ type: 'info', text: 'Chrome is waiting for your permission. Allow downloads for this site, or tap Save below.' });
+      setMsg({ type: 'info', text: 'Browser is waiting for permission. Allow downloads for this site, or tap Save below.' });
     } else {
       setMsg({ type: ok ? 'info' : 'error', text: ok ? `${ok} of ${items.length} saved. ${bad.length} failed: ${lastErr}` : lastErr });
     }
@@ -906,13 +1050,19 @@ export default function App() {
   };
 
   const download = () => {
-    if (!queueItems.length) return setMsg({ type: 'error', text: 'Paste a YouTube link or pick a video from search.' });
+    if (!queueItems.length) return setMsg({ type: 'error', text: 'Paste a YouTube, Instagram, Facebook or X link, or search a song.' });
     const useClip = clip && !multi && scope === 'video';
     const s = toSec(start), e = toSec(end);
     if (useClip && (s === null || e === null || e <= s)) {
       return setMsg({ type: 'error', text: 'Enter a valid clip range, for example 0:30 to 1:15.' });
     }
-    return runQueue(queueItems, useClip ? { start: s, end: e } : {});
+    if (useClip && preset === 'gif' && (e - s) > 20) {
+      return setMsg({ type: 'error', text: 'GIF clip max 20 seconds tak rakhein for super-fast export.' });
+    }
+    const extra = useClip
+      ? { start: s, end: e, preset: preset || undefined, formatOverride: preset === 'gif' ? 'gif' : undefined }
+      : {};
+    return runQueue(queueItems, extra);
   };
 
   const cancel = () => {
@@ -925,8 +1075,11 @@ export default function App() {
 
   const count = queueItems.length;
   const mbFormatted = curOpt ? fmtMb(curOpt.mb, curOpt.exact) : null;
-  const dlLabel = `Download${count > 1 ? ` ${count} videos` : ''}${mbFormatted ? ` · ${mbFormatted}` : ''}`;
-  const hasSubs = single && info?.subs?.length;
+  const clipDur = clip && !multi && scope === 'video' ? Math.max(0, (toSec(end) ?? 0) - (toSec(start) ?? 0)) : 0;
+  const dlLabel = clip && preset === 'gif' && !multi && scope === 'video'
+    ? `Download Animated GIF${clipDur > 0 ? ` · ${clipDur}s` : ''}`
+    : `Download${count > 1 ? ` ${count} videos` : ''}${clip && preset === 'ringtone' ? ' Ringtone' : clip && preset === 'status' ? ' WA Status' : ''}${!clip && mbFormatted ? ` · ${mbFormatted}` : ''}`;
+  const hasSubs = single && !isSocial && info?.subs?.length;
 
   return (
     <div className="app">
@@ -1000,12 +1153,13 @@ export default function App() {
                   <textarea
                     ref={inputRef}
                     id="link"
-                    rows={2}
+                    rows={text.includes('\n') ? Math.min(4, text.split('\n').length) : 1}
+                    className={text.includes('\n') ? 'is-multi' : ''}
                     inputMode="search"
                     autoCapitalize="off"
                     autoCorrect="off"
                     spellCheck="false"
-                    placeholder="Type a song/movie name or paste YouTube link..."
+                    placeholder="Search song or paste YT / IG / FB / X link..."
                     value={text}
                     disabled={busy}
                     onChange={(e) => {
@@ -1080,7 +1234,7 @@ export default function App() {
                   <span><Svg d={IC.shield} size={14} /> SponsorBlock</span>
                 </label>
               </div>
-              <p className="hint">Type any song/movie name to search, or paste multiple links (one per line).</p>
+              <p className="hint">Search YouTube songs, or paste YouTube, Instagram Reels, Facebook &amp; X links.</p>
             </div>
 
             {/* Lazy-Loaded YouTube Search (Inline Normal View OR True Full-Screen View) */}
@@ -1105,23 +1259,29 @@ export default function App() {
             {!multi && preview && scope === 'video' && (
               <div className="preview">
                 <div className="thumb">
-                  <img src={preview.thumb} alt="" width="320" height="180" />
+                  {preview.thumb ? (
+                    <img src={preview.thumb} alt="" width="320" height="180" />
+                  ) : (
+                    <div className="thumb-fallback"><Svg d={IC.globe} size={28} /></div>
+                  )}
                   {preview.duration && <b>{preview.duration}</b>}
                 </div>
                 <div className="preview-body">
                   <p className="title" title={preview.title}>{preview.title}</p>
                   <p className="sub">
-                    {[preview.channel, views(preview.views), niceDate(preview.date)].filter(Boolean).join(' · ') || 'Loading video metadata...'}
+                    {[preview.platform, preview.channel, views(preview.views), niceDate(preview.date)].filter(Boolean).join(' · ') || 'Loading video metadata...'}
                   </p>
                   <div className="preview-actions">
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      onClick={downloadThumb}
-                      disabled={thumbBusy}
-                    >
-                      <Svg d={IC.img} size={14} /> {thumbBusy ? 'Saving...' : 'Save HD Thumb'}
-                    </button>
+                    {!preview.isSocial && preview.vid && (
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        onClick={downloadThumb}
+                        disabled={thumbBusy}
+                      >
+                        <Svg d={IC.img} size={14} /> {thumbBusy ? 'Saving...' : 'Save HD Thumb'}
+                      </button>
+                    )}
                     {loadingSize && (
                       <span className="sync-pill">
                         <i />{infoBusy ? 'Fetching qualities...' : 'Verifying exact sizes...'}
@@ -1157,7 +1317,7 @@ export default function App() {
 
             <div className="seg" style={{ '--i': FORMATS.findIndex(([v]) => v === format), '--n': 3 }} role="group" aria-label="Format">
               {FORMATS.map(([v, l]) => (
-                <button key={v} type="button" className={format === v ? 'on' : ''} onClick={() => setFormat(v)} disabled={busy} aria-pressed={format === v}>{l}</button>
+                <button key={v} type="button" className={format === v ? 'on' : ''} onClick={() => { setFormat(v); if (preset === 'gif') setPreset(''); }} disabled={busy} aria-pressed={format === v}>{l}</button>
               ))}
             </div>
 
@@ -1188,6 +1348,28 @@ export default function App() {
                   );
                 })}
               </div>
+
+              {/* Multi-Audio Language Track Selector (appears only when video has 2+ audio tracks) */}
+              {audioTracks.length > 0 && (
+                <div className="audio-track-bar">
+                  <span className="audio-track-lbl">
+                    <Svg d={IC.volume} size={15} /> Audio track
+                  </span>
+                  <select
+                    className="audio-track-sel"
+                    value={audioLang}
+                    onChange={(e) => setAudioLang(e.target.value)}
+                    disabled={busy}
+                  >
+                    {audioTracks.map((tr) => (
+                      <option key={tr.id} value={tr.id}>
+                        {tr.label || langName(tr.lang || 'orig')}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <p className="est">
                 {count > 1 || (scope === 'playlist' && pl)
                   ? 'Each video has its own size. Exact size shows when it is done.'
@@ -1201,9 +1383,11 @@ export default function App() {
             </div>
 
             <details className="more">
-              <summary>More options (Subtitles, Clip Cutter)</summary>
+              <summary>
+                <span>More options (Subtitles, Clip Cutter{chapters.length ? `, ${chapters.length} Chapters` : ''})</span>
+              </summary>
               <div className="more-body">
-                {format === 'mp4' && (
+                {format === 'mp4' && !isSocial && (
                   <div className="field">
                     <span>Subtitles (embed inside video or save .SRT)</span>
                     <div className="sub-row">
@@ -1225,20 +1409,107 @@ export default function App() {
                     </div>
                   </div>
                 )}
+
                 {!multi && scope === 'video' && (
                   <>
+                    {/* 1-Click YouTube Chapter Picker */}
+                    {chapters.length > 0 && (
+                      <div className="field">
+                        <span className="chap-head"><Svg d={IC.bookmark} size={14} /> 1-Click Chapters (tap to select clip)</span>
+                        <div className="chap-list">
+                          {chapters.map((ch, idx) => (
+                            <button
+                              key={`${ch.start}-${idx}`}
+                              type="button"
+                              className="chap-pill"
+                              onClick={() => pickChapter(ch)}
+                              disabled={busy}
+                              title={`${fmtSec(ch.start)} - ${fmtSec(ch.end || totalSec)}`}
+                            >
+                              <b>{fmtSec(ch.start)}</b>
+                              <span>{ch.title}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     <label className="toggle">
-                      <input type="checkbox" className="switch" checked={clip} onChange={(e) => setClip(e.target.checked)} disabled={busy} />
-                      Download only a part of the video (Clip Cutter)
+                      <input type="checkbox" className="switch" checked={clip} onChange={(e) => toggleClip(e.target.checked)} disabled={busy} />
+                      Clip Cutter &amp; Smart Presets (Ringtone / Status / GIF)
                     </label>
+
                     {clip && (
-                      <div className="grid2">
-                        <label className="field">Start
-                          <input placeholder="0:30" value={start} onChange={(e) => setStart(e.target.value)} disabled={busy} />
-                        </label>
-                        <label className="field">End {info && <span className="sub">(video is {info.duration})</span>}
-                          <input placeholder="1:15" value={end} onChange={(e) => setEnd(e.target.value)} disabled={busy} />
-                        </label>
+                      <div className="clip-box">
+                        <div className="preset-row">
+                          <button type="button" className={`preset-btn${preset === 'ringtone' ? ' on' : ''}`} onClick={() => applyPreset('ringtone')} disabled={busy}>
+                            <Svg d={IC.music} size={14} /> 30s Ringtone
+                          </button>
+                          <button type="button" className={`preset-btn${preset === 'status' ? ' on' : ''}`} onClick={() => applyPreset('status')} disabled={busy}>
+                            <Svg d={IC.smartphone} size={14} /> WA Status
+                          </button>
+                          <button type="button" className={`preset-btn${preset === 'gif' ? ' on' : ''}`} onClick={() => applyPreset('gif')} disabled={busy}>
+                            <Svg d={IC.film} size={14} /> 10s GIF
+                          </button>
+                        </div>
+
+                        {/* Visual Dual-Range Timeline Slider */}
+                        {totalSec > 2 && (
+                          <div className="clip-slider">
+                            <div className="clip-slider-meta">
+                              <span>Start: <b>{fmtSec(clipStartSec)}</b></span>
+                              <span className="clip-len">{Math.max(1, clipEndSec - clipStartSec)}s selected</span>
+                              <span>End: <b>{fmtSec(clipEndSec)}</b></span>
+                            </div>
+                            <div className="dual-range">
+                              <div className="dual-track" />
+                              <div
+                                className="dual-fill"
+                                style={{
+                                  left: `${(clipStartSec / totalSec) * 100}%`,
+                                  width: `${Math.max(1, ((clipEndSec - clipStartSec) / totalSec) * 100)}%`,
+                                }}
+                              />
+                              <input
+                                type="range"
+                                min={0}
+                                max={totalSec - 1}
+                                value={clipStartSec}
+                                disabled={busy}
+                                aria-label="Clip start time"
+                                onChange={(e) => {
+                                  const nextS = Math.min(Number(e.target.value), clipEndSec - 1);
+                                  setStart(fmtSec(nextS));
+                                  if (preset === 'gif' && clipEndSec - nextS > 20) {
+                                    setEnd(fmtSec(nextS + 20));
+                                  }
+                                }}
+                              />
+                              <input
+                                type="range"
+                                min={1}
+                                max={totalSec}
+                                value={clipEndSec}
+                                disabled={busy}
+                                aria-label="Clip end time"
+                                onChange={(e) => {
+                                  let nextE = Math.max(Number(e.target.value), clipStartSec + 1);
+                                  if (preset === 'gif' && nextE - clipStartSec > 20) nextE = clipStartSec + 20;
+                                  setEnd(fmtSec(nextE));
+                                }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="grid2">
+                          <label className="field">Start
+                            <input placeholder="0:30" value={start} onChange={(e) => setStart(e.target.value)} disabled={busy} />
+                          </label>
+                          <label className="field">End {info?.duration && <span className="sub">(video is {info.duration})</span>}
+                            <input placeholder="1:15" value={end} onChange={(e) => setEnd(e.target.value)} disabled={busy} />
+                          </label>
+                        </div>
                       </div>
                     )}
                   </>
